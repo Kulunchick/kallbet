@@ -50,5 +50,6 @@ pub mod audit;
 pub use audit::*;
 mod scheduler;
 pub use scheduler::*;
+pub mod forecaster;
 pub mod promotion;
 mod registry;

@@ -11,6 +11,71 @@ Two ways to run it, with the same binary and the same configuration file format:
 
 Plain `docker compose up -d` does not start the sidecar: the existing `kallbet` + `chrome` stack is unchanged.
 
+## Live forecaster, phase 1 (#65)
+
+An opt-in bot policy loads a research export on startup.
+
+```json
+{"policy": {"Forecaster": {"model": "models/lgbm-ext.json"}}}
+```
+
+Use `logreg-ext.json` for logistic regression. Keep `lgbm-ext.txt` beside
+`lgbm-ext.json`. Startup validates the bundle, and the audit identifies the
+model by name and metadata digest. The LightGBM metadata also records the
+text model digest. Default profiles still use their existing policies.
+
+The live policy currently submits the anchor's prediction and names the
+missing sources in the rationale and audit. The market and Valve feeds can
+provide the anchor inputs, and PandaScore supplies format and tier. Both
+models still need cross-Event results history (series Elo, form, head-to-head,
+and rest), HLTV match records (at least played maps for map Elo and map pool),
+and weekly HLTV rankings. `lgbm-ext` also uses match-page context such as
+rank badges, rosters, player stats, vetoes, and side scores. The existing
+`Promoted` policy still checks Signal Lab verdicts. Apply that gate to
+forecaster-backed decisions when the feature inputs are available.
+
+Export from a separate checkout of `Kulunchick/ml-forecaster` with its Python
+environment active. The archive is read-only and defaults to
+`D:/Projects/KallBet/target/research-archive-ext`.
+
+```sh
+python sidecar/scripts/export_forecaster.py --research /path/to/checkout/research/ml --cutoff 2026-11-01T00:00:00Z --out sidecar/tests/fixtures/forecaster
+cargo test -p kallbet-ai --test forecaster -- --nocapture
+```
+
+The committed bundle uses research revision `e69bfae`, LightGBM 4.7.0 and
+scikit-learn 1.9.1. It fits on 10,804 Matches with results known strictly
+before the cutoff and uses 200 in-scope rows sampled across that history for
+numerical parity. The test compares each orientation and the clipped
+symmetric probability within `1e-6`. These rows check inference, so
+training-set overlap is intentional. Rust reads binary constant-leaf trees
+without a LightGBM runtime. Its split routing follows the upstream
+[LightGBM tree implementation](https://github.com/microsoft/LightGBM/blob/v4.6.0/include/LightGBM/tree.h).
+
+### Proposed SQLite feature store
+
+- Keep a dedicated local SQLite file beside the audit database. Let the
+  PandaScore archive collector write results, the HLTV research collector
+  write pre-Match snapshots and post-Match records, and the ML data branch's
+  weekly ranking collector write dated editions. Persist source event IDs,
+  payload digests and ingestion cursors. Feed collector output into the store
+  in transactions with idempotent inserts so interrupted batches can resume.
+- Keep versioned tables for `match_results`, `hltv_pre_match`,
+  `hltv_match_records`, `weekly_rankings` and source-to-canonical team and
+  Match IDs. Preserve corrections as new observations with their own
+  `available_at` and source revision. Index by canonical team or Match plus
+  availability time. Train on the same canonical IDs as inference.
+- Read all providers in one snapshot and select only observations strictly
+  older than the decision cutoff. A result also needs a known finish before
+  that cutoff. Ranking editions need a trustworthy publication time and
+  Match-page features need a pre-Match snapshot. Backfilled data with no
+  reliable availability time must carry its actual first observation time.
+- Port the research feature groups behind a read-only sidecar adapter. Emit
+  the metadata's column order, fills and availability flags, and attach the
+  latest source timestamp to each row. Missing source coverage keeps the
+  anchor fallback. Before activation, verify full feature parity on replay
+  cutoffs, then use the Signal Lab protocol to evaluate promotion.
+
 ## 1. Secret and Invite Links (both ways)
 
 1. **Generate the shared secret** once and keep it out of git:

@@ -24,6 +24,7 @@ struct Member {
 pub struct Promotion {
     members: Vec<Member>,
     combination: Option<Combiner>,
+    forecaster: Option<crate::forecaster::Forecaster>,
     /// `name/<sha-256 of the report>`: recorded in every dossier the bot decides on.
     pub identity: String,
     /// What the Rationale names: the signal, or the combination's members.
@@ -62,6 +63,17 @@ fn decode(name: &str, parameters: Value) -> Result<Box<dyn FittedSignal>> {
 }
 
 impl Promotion {
+    pub fn load_forecaster(path: &Path) -> Result<Self> {
+        let model = crate::forecaster::Forecaster::load(path)?;
+        Ok(Self {
+            label: model.name.clone(),
+            identity: model.identity.clone(),
+            members: Vec::new(),
+            combination: None,
+            forecaster: Some(model),
+        })
+    }
+
     /// Reads `name` from a Signal Lab report. A name the lab did not promote
     /// (or, for `combination`, a run that froze nothing) is an error saying why.
     pub fn load(name: &str, path: &Path) -> Result<Self> {
@@ -165,6 +177,7 @@ impl Promotion {
             label: names.join(" + "),
             members,
             combination,
+            forecaster: None,
             identity: format!("{name}/{}", crate::digest(&bytes)),
         })
     }
@@ -180,6 +193,12 @@ impl Promotion {
                 reason: Some(reason),
             })
         };
+        if let Some(model) = &self.forecaster {
+            return anchor(format!(
+                "{} requires live results history, HLTV match records and weekly HLTV rankings",
+                model.name
+            ));
+        }
         let mut fits = Vec::new();
         for m in &self.members {
             match &m.fit {
