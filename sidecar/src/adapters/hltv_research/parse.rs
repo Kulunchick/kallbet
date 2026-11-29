@@ -13,21 +13,8 @@ pub enum ParseError {
     InvalidMarkup(String),
 }
 
-/// Detects Cloudflare challenge / block pages from HTTP status, response headers, or HTML body.
-pub fn is_cloudflare_challenge(status: u16, cf_mitigated: Option<&str>, body: &str) -> bool {
-    if status == 403 || status == 429 {
-        return true;
-    }
-    if cf_mitigated.is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    let head = &body[..body.len().min(8192)];
-    head.contains("<title>Just a moment...</title>")
-        || head.contains("_cf_chl_opt")
-        || head.contains("cf-browser-verification")
-        || head.contains("Attention Required! | Cloudflare")
-        || head.contains("challenges.cloudflare.com")
-}
+/// Detects Cloudflare challenge / block pages (the shared stop rule, ticket #68).
+pub use hltv_client::is_cloudflare_challenge;
 
 fn sel(s: &str) -> Selector {
     Selector::parse(s).expect("valid static CSS selector")

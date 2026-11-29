@@ -12,6 +12,8 @@
 #                            sidecar (docs/sidecar.md). It needs sidecar.env and
 #                            sidecar.json on the server, which this script never writes.
 #   KALLBET_AI_TARGET        sidecar (default) or sidecar-cli: the sidecar image flavour
+#   KALLBET_AI_FEATURES      Cargo features of kallbet-ai (default none);
+#                            hltv-impersonate builds the HLTV transport (docs/deploy.md)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +32,7 @@ remote_dir=${KALLBET_DEPLOY_DIR:-/opt/kallbet}
 keep=${KALLBET_KEEP_IMAGES:-2}
 with_sidecar=${KALLBET_DEPLOY_SIDECAR:-false}
 ai_target=${KALLBET_AI_TARGET:-sidecar}
+ai_features=${KALLBET_AI_FEATURES:-}
 # Word-splitting of the options is intended.
 # shellcheck disable=SC2206
 ssh_opts=(${KALLBET_DEPLOY_SSH_OPTS:-})
@@ -48,8 +51,9 @@ echo "==> building kallbet:$tag"
 docker build -t "kallbet:$tag" "$root"
 
 if [ "$with_sidecar" = true ]; then
-  echo "==> building kallbet-ai:$tag ($ai_target)"
-  docker build -f "$root/Dockerfile.sidecar" --target "$ai_target" -t "kallbet-ai:$tag" "$root"
+  echo "==> building kallbet-ai:$tag ($ai_target${ai_features:+, features: $ai_features})"
+  docker build -f "$root/Dockerfile.sidecar" --target "$ai_target" \
+    --build-arg "KALLBET_AI_FEATURES=$ai_features" -t "kallbet-ai:$tag" "$root"
 fi
 
 echo "==> shipping files to $remote_dir"

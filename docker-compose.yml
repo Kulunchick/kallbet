@@ -64,6 +64,10 @@ services:
       dockerfile: Dockerfile.sidecar
       # `sidecar` (binary only) or `sidecar-cli` (adds the claude and codex CLIs).
       target: ${KALLBET_AI_TARGET:-sidecar}
+      args:
+        # Cargo features of kallbet-ai: `hltv-impersonate` for HLTV collection
+        # (docs/deploy.md, "HLTV impersonation build"). Empty by default.
+        KALLBET_AI_FEATURES: ${KALLBET_AI_FEATURES:-}
     restart: unless-stopped
     # Reaps the CLI subprocesses and forwards the stop signal.
     init: true

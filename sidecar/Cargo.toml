@@ -5,9 +5,11 @@ edition = "2024"
 
 [features]
 default = []
-# Optional iOS TLS/HTTP2 impersonation transport for ticket #36's offline HLTV
-# research collector. Never enabled in default or production Docker builds.
-hltv-impersonate = ["dep:wreq", "dep:wreq-util"]
+# The iOS TLS/HTTP2-impersonating HLTV transport of the shared `hltv-client`
+# (tickets #36, #68). Needed for any request to the real HLTV. Off by default;
+# the sidecar image enables it with the build argument KALLBET_AI_FEATURES
+# (docs/deploy.md, "HLTV impersonation build").
+hltv-impersonate = ["hltv-client/impersonate"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -15,6 +17,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["serde", "s
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
 hex = "0.4.3"
+hltv-client = { path = "../hltv-client" }
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "gzip", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -27,8 +30,6 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "process"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-wreq = { version = "6.0.0-rc.31", optional = true, features = ["gzip", "brotli", "deflate"] }
-wreq-util = { version = "3.0.0-rc.14", optional = true, features = ["emulation"] }
 
 [dev-dependencies]
 kallbet = { path = ".." }
