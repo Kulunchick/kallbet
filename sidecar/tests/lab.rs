@@ -409,14 +409,25 @@ fn run_lab(archive: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
 #[test]
 fn the_lab_subcommand_writes_a_reproducible_report_and_records_each_run() {
     let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    for out in [&one, &two] {
-        let run = run_lab(&fixtures(), out.path(), &["--seed", "7", "--signal", "rating_calibration"]);
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-    }
+    // The two runs are independent: they overlap.
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = [&one, &two]
+            .into_iter()
+            .map(|out| {
+                scope.spawn(|| {
+                    run_lab(&fixtures(), out.path(), &["--seed", "7", "--signal", "rating_calibration"])
+                })
+            })
+            .collect();
+        for run in runs {
+            let run = run.join().unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    });
     let read = |dir: &tempfile::TempDir, f: &str| std::fs::read(dir.path().join(f)).unwrap();
     assert_eq!(read(&one, "report.md"), read(&two, "report.md"));
     assert_eq!(read(&one, "report.json"), read(&two, "report.json"));

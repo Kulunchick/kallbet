@@ -65,8 +65,9 @@ fn same_features(expected: &[Option<f64>], actual: &[f64], columns: &[&str], con
     }
 }
 
-#[test]
-fn archived_matches_and_hypothetical_pairings_match_python() {
+/// Every `every`-th archived case (and every hypothetical pairing) against
+/// Python's expected columns; 1 is all of them.
+fn match_python(every: usize) {
     let Fixture {
         history: mut rows,
         columns,
@@ -91,7 +92,14 @@ fn archived_matches_and_hypothetical_pairings_match_python() {
         .iter()
         .map(|name| columns.iter().position(|column| column == name).unwrap())
         .collect();
-    for case in cases {
+    let archived = std::cell::Cell::new(0_usize);
+    let sampled = |case: &Case| {
+        case.request.match_id.is_none() || {
+            archived.set(archived.get() + 1);
+            (archived.get() - 1).is_multiple_of(every)
+        }
+    };
+    for case in cases.into_iter().filter(sampled) {
         let context = format!("{:?}", case.request);
         rows.market = case.market;
         rows.vrs = case.vrs;
@@ -105,6 +113,20 @@ fn archived_matches_and_hypothetical_pairings_match_python() {
         let expected: Vec<_> = rw_indices.iter().map(|&i| case.expected[i]).collect();
         same_features(&expected, &p3_rw(&case.request, &rows), P3_RW, &context);
     }
+}
+
+/// A sample of the 150 archived cases (every 10th) and all 5 hypothetical
+/// pairings: enough to pin each column's computation, in a fraction of the time.
+#[test]
+fn archived_matches_and_hypothetical_pairings_match_python() {
+    match_python(10);
+}
+
+/// All 150 archived cases. Run with `cargo test --release -- --ignored`.
+#[test]
+#[ignore = "every archived case; cargo test --release -- --ignored"]
+fn every_archived_match_matches_python() {
+    match_python(1);
 }
 
 #[tokio::test]

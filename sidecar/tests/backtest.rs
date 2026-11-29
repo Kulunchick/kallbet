@@ -343,22 +343,35 @@ async fn run_with_injected(kind: &'static str, offset: Duration) -> Result<(), S
     }
 }
 
-#[tokio::test]
-async fn any_datum_observed_at_or_after_the_match_cutoff_aborts_the_run() {
-    for kind in ["odds", "vrs", "liquipedia", "news"] {
-        for offset in [Duration::zero(), Duration::seconds(1), Duration::hours(2)] {
-            assert!(
-                run_with_injected(kind, offset).await.is_err(),
-                "{kind} at +{offset}"
-            );
+#[test]
+fn any_datum_observed_at_or_after_the_match_cutoff_aborts_the_run() {
+    // One thread (and runtime) per kind of datum: the kinds are independent.
+    std::thread::scope(|scope| {
+        let kinds: Vec<_> = ["odds", "vrs", "liquipedia", "news"]
+            .into_iter()
+            .map(|kind| {
+                scope.spawn(move || {
+                    tokio::runtime::Runtime::new().unwrap().block_on(async {
+                        for offset in [Duration::zero(), Duration::seconds(1), Duration::hours(2)] {
+                            assert!(
+                                run_with_injected(kind, offset).await.is_err(),
+                                "{kind} at +{offset}"
+                            );
+                        }
+                        // The same datum two seconds before the cutoff is accepted.
+                        assert_eq!(
+                            run_with_injected(kind, -Duration::seconds(2)).await,
+                            Ok(()),
+                            "{kind}"
+                        );
+                    })
+                })
+            })
+            .collect();
+        for kind in kinds {
+            kind.join().unwrap();
         }
-        // The same datum two seconds before the cutoff is accepted.
-        assert_eq!(
-            run_with_injected(kind, -Duration::seconds(2)).await,
-            Ok(()),
-            "{kind}"
-        );
-    }
+    });
 }
 
 #[tokio::test]
