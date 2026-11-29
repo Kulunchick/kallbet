@@ -161,14 +161,18 @@ def potm_labels(rebuild=False, log=print) -> pd.DataFrame:
 
 def player_series(rebuild=False) -> pd.DataFrame:
     """One row per (HLTV match, player): team_id, started (µs), rating, kills, deaths, adr, kast,
-    rounds; series totals (scope 'all', side 'all'), started before the boundary."""
+    rounds, maps (per-map stat rows); series totals (scope 'all', side 'all'), started before the boundary."""
     f = out_dir() / "player_series.parquet"
     if f.exists() and not rebuild:
         return pd.read_parquet(f)
     cols = ["match_id", "started_at", "scope", "side", "team_id", "player_id", "nickname", "rating_version",
             "map_rounds", "kills", "deaths", "adr", "kast_pct"]
-    s = pd.read_parquet(AUDIT / "hltv_player_match_stats.parquet", columns=cols)
-    s = s[(s["scope"] == "all") & (s["side"] == "all")].copy()
+    full = pd.read_parquet(AUDIT / "hltv_player_match_stats.parquet", columns=cols)
+    per_map = full[(full["scope"] != "all") & (full["side"] == "all")]
+    maps = per_map.groupby(["match_id", "player_id", "team_id"]).size().rename("maps").reset_index()
+    s = full[(full["scope"] == "all") & (full["side"] == "all")].copy()
+    s = s.merge(maps, on=["match_id", "player_id", "team_id"], how="left")
+    s["maps"] = s["maps"].fillna(0).astype(int)  # maps with a per-map stat row (the tie rule)
     r = pd.read_parquet(AUDIT / "player_stats_all_columns.parquet", columns=["match_id", "scope", "side", "player_id", "team_id", "rating"])
     r = r[(r["scope"] == "all") & (r["side"] == "all")].drop(columns=["scope", "side"])
     r["rating"] = pd.to_numeric(r["rating"], errors="coerce")

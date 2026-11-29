@@ -162,7 +162,43 @@ def part_a(log=print) -> tuple[list[str], dict]:
 
 # ------------------------------------------------------------------ (b)
 
-VARIANTS = [("potm", "prev"), ("potm", "page"), ("rating", "prev"), ("adr", "prev"), ("kd", "prev")]
+VARIANTS = [("rating", "prev"), ("adr", "prev"), ("rating", "page"), ("kd", "prev"), ("potm", "prev"), ("potm", "page")]
+
+
+def section(L, df, title, role):
+    """Top-1/top-3 table, the rule, winner share, calibration and formats for one label on the primary group."""
+    p = df[df["group"] == PRIMARY]
+    bd = mvp.paired(p, "model_top1", "ratfav_top1")
+    verdict = "beats the simple rule" if bd["low"] > 0 else "does not beat the simple rule measurably"
+    out = {"n": len(p), "top1": mvp.summarize(p, "model_top1"), "top3": mvp.summarize(p, "model_top3"),
+           "ratfav_top1": mvp.summarize(p, "ratfav_top1"), "ratfav_top3": mvp.summarize(p, "ratfav_top3"),
+           "rat_top1": mvp.summarize(p, "rat_top1"), "delta": bd, "verdict": verdict,
+           "on_winner": mvp.summarize(p.assign(w=p["on_winner"].astype(float)), "w"), "in_cand": float(p["in_cand"].mean())}
+    L += [f"### {title}, {PRIMARY} ({len(p)} Matches, all formats)", "",
+          "| Method | Top-1 [90%] | Top-3 [90%] | Δ top-1 vs best-rated on predicted winner [90%] |", "|---|---|---|---|"]
+    for name, c1, c3 in (("model", "model_top1", "model_top3"), ("best prior-rated on predicted winner", "ratfav_top1", "ratfav_top3"),
+                         ("best prior-rated overall", "rat_top1", "rat_top3"), ("uniform 1/10 (expected)", "uniform_top1", "uniform_top3")):
+        d = "—" if c1 == "ratfav_top1" else ci(mvp.paired(p, c1, "ratfav_top1"), unit="pp")
+        L.append(f"| {name} | {ci(mvp.summarize(p, c1))} | {ci(mvp.summarize(p, c3))} | {d} |")
+    L += ["", f"**Rule ({role}; Δ top-1, model − best prior-rated on predicted winner): {ci(bd, unit='pp')} → the model {verdict}.**", "",
+          f"MVP on the winning team: {ci(out['on_winner'])}; MVP among the candidates: {pct(p['in_cand'].mean())}; "
+          f"model top-1 when the favourite won: {pct(p[p['fav_won']]['model_top1'].mean())}, when it lost: {pct(p[~p['fav_won']]['model_top1'].mean())}; "
+          f"the model's pick is on the favourite in {pct(p['model_pick_on_fav'].mean())}.", ""]
+    L += ["Calibration of the model's P(top-1 pick):", "", "| P(top-1) | Matches | Mean P | Hit |", "|---|---:|---:|---:|"]
+    for lo, hi in zip([0, .15, .2, .25, .3, .35, .45], [.15, .2, .25, .3, .35, .45, 1.01]):
+        s = p[(p["model_p1"] >= lo) & (p["model_p1"] < hi)]
+        if len(s):
+            L.append(f"| {lo:.2f}–{min(hi, 1):.2f} | {len(s)} | {pct(s['model_p1'].mean())} | {pct(s['model_top1'].mean())} |")
+    L += ["", f"Mean P(top-1) {pct(p['model_p1'].mean())} against a top-1 hit rate of {pct(p['model_top1'].mean())}. Mean log-loss of "
+          f"P(true MVP) (1e-6 when the MVP was not a candidate): {-np.log(np.clip(p['model_p_true'], 1e-6, 1)).mean():.3f} against "
+          f"uniform {np.log(10):.3f}.", "",
+          "| Format | Matches | Model top-1 | Best-rated on predicted winner top-1 | Model top-3 |", "|---|---:|---:|---:|---:|"]
+    for fmt in ("bo1", "bo3", "bo5"):
+        s = p[p["format"] == fmt]
+        if len(s):
+            L.append(f"| {fmt} | {len(s)} | {pct(s['model_top1'].mean())} | {pct(s['ratfav_top1'].mean())} | {pct(s['model_top3'].mean())} |")
+    L.append("")
+    return out
 
 
 def part_b(log=print) -> tuple[list[str], dict]:
@@ -197,37 +233,15 @@ def part_b(log=print) -> tuple[list[str], dict]:
           f"so it mostly shows the five who played). {pct(ls['prev_fallback_to_page'])} of teams had no previous HLTV match "
           "and used the page lineup.", ""]
     summary["lineup"] = ls
-    # primary
-    df = res[("potm", "prev")]
-    p = df[df["group"] == PRIMARY]
-    b1 = mvp.summarize(p, "model_top1")
-    bd = mvp.paired(p, "model_top1", "ratfav_top1")
-    summary["primary"] = {"n": len(p), "top1": b1, "top3": mvp.summarize(p, "model_top3"), "ratfav_top1": mvp.summarize(p, "ratfav_top1"),
-                          "delta": bd, "verdict": "beats the simple rule" if bd["low"] > 0 else "does not beat the simple rule measurably",
-                          "on_winner": float(p["on_winner"].mean()), "in_cand": float(p["in_cand"].mean())}
-    L += [f"### Primary: POTM label, previous-five candidates, {PRIMARY} ({len(p)} Matches, all formats)", "",
-          "| Method | Top-1 [90%] | Top-3 [90%] | Δ top-1 vs best-rated on predicted winner [90%] |", "|---|---|---|---|"]
-    for name, c1, c3 in (("model (primary)", "model_top1", "model_top3"), ("best prior-rated on predicted winner", "ratfav_top1", "ratfav_top3"),
-                         ("best prior-rated overall", "rat_top1", "rat_top3"), ("uniform 1/10 (expected)", "uniform_top1", "uniform_top3")):
-        d = "—" if c1 == "ratfav_top1" else ci(mvp.paired(p, c1, "ratfav_top1"), unit="pp")
-        L.append(f"| {name} | {ci(mvp.summarize(p, c1))} | {ci(mvp.summarize(p, c3))} | {d} |")
-    L += ["", f"**Primary rule (Δ top-1, model − best prior-rated on predicted winner): {ci(bd, unit='pp')} → the model "
-          f"{summary['primary']['verdict']}.**", "",
-          f"MVP on the winning team: {pct(p['on_winner'].mean())}; MVP among the candidates: {pct(p['in_cand'].mean())}; "
-          f"top-1 when the favourite won: {pct(p[p['fav_won']]['model_top1'].mean())}, when it lost: {pct(p[~p['fav_won']]['model_top1'].mean())}; "
-          f"the model's pick is on the favourite in {pct(p['model_pick_on_fav'].mean())}.", ""]
-    L += ["Calibration of the model's P(top-1 pick):", "", "| P(top-1) | Matches | Mean P | Hit |", "|---|---:|---:|---:|"]
-    for lo, hi in zip([0, .15, .2, .25, .3, .35], [.15, .2, .25, .3, .35, 1.01]):
-        s = p[(p["model_p1"] >= lo) & (p["model_p1"] < hi)]
-        if len(s):
-            L.append(f"| {lo:.2f}–{min(hi, 1):.2f} | {len(s)} | {pct(s['model_p1'].mean())} | {pct(s['model_top1'].mean())} |")
-    L += ["", f"Mean log-loss of P(true MVP) (0 → 1e-6 when the MVP was not a candidate): "
-          f"{-np.log(np.clip(p['model_p_true'], 1e-6, 1)).mean():.3f} against uniform {np.log(10):.3f}.", ""]
-    L += ["By format (primary variant):", "", "| Format | Matches | Model top-1 | Best-rated on predicted winner top-1 | Model top-3 |", "|---|---:|---:|---:|---:|"]
-    for fmt in ("bo1", "bo3", "bo5"):
-        s = p[p["format"] == fmt]
-        if len(s):
-            L.append(f"| {fmt} | {len(s)} | {pct(s['model_top1'].mean())} | {pct(s['ratfav_top1'].mean())} | {pct(s['model_top3'].mean())} |")
+    tie = mvp.tie_stats(rows, PRIMARY)
+    L += [f"Tie rule on {PRIMARY} ({tie['n']} Matches): the top series rating is shared by two or more players in "
+          f"{tie['tied']} Matches ({pct(tie['tied'] / max(tie['n'], 1))}); settled by maps played in {tie['by_maps']}, by ADR in "
+          f"{tie['by_adr']}, by kills − deaths in {tie['by_kd']}, by player id in {tie['by_id']}. Rating versions of the labelled "
+          f"series: {tie['versions']}.", ""]
+    summary["ties"] = tie
+    summary["primary"] = section(L, res[("rating", "prev")], "Primary (b′): highest series rating, previous-five candidates", "primary")
+    summary["secondary_adr"] = section(L, res[("adr", "prev")], "Secondary (b′): highest series ADR (date-stable), previous-five candidates", "secondary")
+    summary["earlier_potm"] = section(L, res[("potm", "prev")], "Earlier analysis (b): HLTV Player of the match (viewer vote), previous-five candidates", "earlier primary")
     L += ["", "### Label and candidate variants (exploratory)", "",
           "| Label / candidates | Group | Matches | MVP on winner | Model top-1 [90%] | Best-rated on predicted winner | Best-rated overall | Model top-3 | Δ top-1 vs best-rated on winner [90%] |",
           "|---|---|---:|---:|---|---:|---:|---:|---|"]
@@ -241,7 +255,7 @@ def part_b(log=print) -> tuple[list[str], dict]:
                      f"{ci(mvp.paired(s, 'model_top1', 'ratfav_top1'), unit='pp')} |")
     L += ["", "Rows where the conditional logit had fewer than 200 earlier labelled Matches (early Events) rank a team's "
           "candidates by decayed rating instead (softmax of 10 × rating): " + ", ".join(f"{g_} {pct(1 - df_['fitted'].mean())}" for g_, df_ in
-                                                 res[('potm', 'prev')].groupby('group')) + ".", ""]
+                                                 res[('rating', 'prev')].groupby('group')) + ".", ""]
     return L, summary
 
 

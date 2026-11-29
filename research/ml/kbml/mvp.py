@@ -3,10 +3,11 @@
 Labels per HLTV match (ten players with series stats, five per team):
 - `potm` (primary): the player in the page's highlighted-player box (HLTV "Player of the match",
   a user vote, or "Top player in match");
-- `rating`: highest series rating (Rating 2.0 until 2023-10-08, 3.0 from 2023-10-16), ties: higher
-  ADR, then higher kills − deaths, then lower player id;
-- `adr`: highest ADR (ties: kills − deaths, player id); `kd`: highest kills − deaths (ties: ADR,
-  player id). The last two are date-stable.
+- `rating` (primary since the operator's decision, SCORE_MVP.md (b′)): highest series rating
+  (Rating 2.0 until 2023-10-08, 3.0 from 2023-10-16), ties: more maps played, higher ADR, higher
+  kills − deaths, lower player id;
+- `adr` (date-stable secondary): highest ADR, ties: maps played, kills − deaths, rating, player id;
+- `kd`: highest kills − deaths, ties: maps played, ADR, player id.
 
 Candidates: `prev` (primary) = each team's five in its previous HLTV match finished before the
 cutoff (fallback: the page lineup); `page` = the lineup listed on the saved page.
@@ -37,6 +38,31 @@ UNLINKED_FINISH = 12 * T.HOUR
 LABEL_DELAY = {"potm": T.DAY, "rating": 0, "adr": 0, "kd": 0}  # the vote needs time to settle
 
 
+RATING_ORDER = ["rating", "maps", "adr", "kd", "player_id"]
+ADR_ORDER = ["adr", "maps", "kd", "rating", "player_id"]
+
+
+def tie_step(g: pd.DataFrame) -> str:
+    """Which key of the rating tie rule settled the label: 'none' (no tie), 'maps', 'adr', 'kd', 'id'."""
+    cur = g[g["rating"] == g["rating"].max()]
+    if len(cur) == 1:
+        return "none"
+    for key in ("maps", "adr", "kd"):
+        cur = cur[cur[key] == cur[key].max()]
+        if len(cur) == 1:
+            return key
+    return "id"
+
+
+def tie_stats(rows, group) -> dict:
+    sel = [r for r in rows if r["group"] == group and r["labels"]["rating"] is not None]
+    steps = pd.Series([r["tie_step"] for r in sel]).value_counts().to_dict()
+    vers = pd.Series([r["rating_version"] for r in sel]).value_counts().to_dict()
+    return {"n": len(sel), "tied": len(sel) - steps.get("none", 0), "by_maps": steps.get("maps", 0),
+            "by_adr": steps.get("adr", 0), "by_kd": steps.get("kd", 0), "by_id": steps.get("id", 0),
+            "versions": {f"Rating {k}": int(v) for k, v in vers.items()}}
+
+
 def _top(g: pd.DataFrame, keys):
     return int(g.sort_values(keys, ascending=[False] * (len(keys) - 1) + [True]).iloc[0]["player_id"])
 
@@ -60,9 +86,11 @@ def hltv_matches(ps: pd.DataFrame, m: pd.DataFrame, potm: pd.DataFrame) -> pd.Da
             r["potm_kind"] = potm_of.loc[hid, "potm_kind"]
         else:
             r["potm"], r["potm_kind"] = None, None
-        r["rating"] = _top(g, ["rating", "adr", "kd", "player_id"]) if g["rating"].notna().all() else None
-        r["adr"] = _top(g, ["adr", "kd", "player_id"]) if g["adr"].notna().all() else None
-        r["kd"] = _top(g, ["kd", "adr", "player_id"]) if g["kd"].notna().all() else None
+        r["rating"] = _top(g, RATING_ORDER) if g["rating"].notna().all() else None
+        r["adr"] = _top(g, ADR_ORDER) if g["adr"].notna().all() else None
+        r["kd"] = _top(g, ["kd", "maps", "adr", "player_id"]) if g["kd"].notna().all() else None
+        r["rating_version"] = g["rating_version"].iloc[0]
+        r["tie_step"] = tie_step(g)
         rows.append(r)
     h = pd.DataFrame(rows)
     fin = m.dropna(subset=["hltv_match_id"]).drop_duplicates("hltv_match_id").set_index("hltv_match_id")["known_finish"]
@@ -201,7 +229,8 @@ def build_rows(log=print):
                      "group": group_of({"in_scope": r.in_scope, "anchor_p": r.anchor_p, "is_qualifier": r.is_qualifier,
                                         "tier": r.tier}),
                      "p_a": float(r.p), "a_won": bool(r.team_a_won), "actual": actual, "cand": cand,
-                     "prev_src": prev_src, "feats": feats, "labels": lab, "potm_kind": hrow.loc[hid, "potm_kind"]})
+                     "prev_src": prev_src, "feats": feats, "labels": lab, "potm_kind": hrow.loc[hid, "potm_kind"],
+                     "tie_step": hrow.loc[hid, "tie_step"], "rating_version": hrow.loc[hid, "rating_version"]})
     log(f"MVP rows: {len(rows)}; skipped {dict(skipped)}")
     return rows, dict(skipped)
 

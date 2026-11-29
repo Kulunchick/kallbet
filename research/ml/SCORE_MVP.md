@@ -145,21 +145,36 @@ lands 62.6% of the time. The other tiers give 39.7% to 42.5%.
 - Bo5: 53 Matches only. "Favourite 3-0" 34.0% [24.5, 45.3], the iid argmax (mostly 3-1) 24.5%,
   random 16.7%. No conclusion.
 
-**(b) MVP.** The label is HLTV's "Player of the match" box: on 98% of scored S/A pages it is a
-user vote, and it matches the top series rating 78% of the time. With previous-match lineups we
-guess the MVP **top-1 23.7% [21.8, 25.9]** and **top-3 51.9% [49.4, 54.5]**, against 10% and 30%
-at random. The simple rule "best prior-rated player on the predicted winner" gets 22.8% top-1, and
-the model's +0.9 pp [−0.5, +2.3] does **not** beat it by the declared rule. 93.7% of MVPs come from
-the winning team. As a result the MVP guess mostly rides on the winner pick: top-1 is 32.3% when
-the favourite wins and 7.4% when it loses. The model's P(top-1) is well calibrated (its 35%+ bin
-hits 47%).
+**(b′) MVP = highest series rating (primary since the operator's decision, declared in
+`a181826`).** On the 1,757 scored S/A Matches (all Rating 3.0) we guess the MVP **top-1 26.0%
+[24.3, 27.8]** and **top-3 52.9% [50.8, 55.3]**, against 10% and 30% at random. The simple rule
+"best prior-rated player on the predicted winner" gets 24.8% [23.0, 26.8] top-1 and 50.1% top-3.
+"Best prior-rated overall" gets 24.9%. The model's margin, +1.2 pp [+0.1, +2.2], is wholly above
+zero, so by the declared rule it **beats the simple rule, but only just**. The rule was fixed after
+the first run had shown this label as an exploratory row, so this is not a blind test. Read it as
+about 1 extra hit per 100 Matches.
 
-- Date-stable labels are a little easier to guess: highest ADR 28.5% top-1, highest kills −
-  deaths 26.0%, highest rating 26.0%.
-- Lineup risk: the previous match's five differ from who actually played in 18.0% of Matches
-  (10.2% of teams). The MVP was still among the ten candidates 99.0% of the time, so lineups cost
-  about 1 pp. The saved page lineup differs in only 0.8%, but those pages were fetched after the
-  Match.
+- 88.3% [87.0, 89.4] of rating MVPs come from the winning team. The guess still rides on the
+  winner pick: top-1 is 32.8% when the favourite wins and 13.0% when it loses.
+- P(top-1) is slightly under-confident: mean 23.1% against 26.0% hit. Its 35%+ bins (243
+  Matches) hit 52% to 59%.
+- The top rating was tied in 42 Matches (2.4%). ADR settled every one; maps played never differed
+  among the tied players.
+- By format: Bo1 22.1%, Bo3 26.2%, Bo5 38.0% (50 Matches).
+- **Date-stable secondary, highest series ADR:** top-1 28.5% [26.7, 30.3], top-3 58.8%; the model
+  beats the simple rule by +4.1 pp [+2.5, +5.7]. ADR MVPs are less tied to the winner (80.9%). The larger
+  margin is plausibly the "earlier MVP share" and ADR features picking out habitual high-damage
+  players whom a rating ranking misses; this is not tested here.
+- Exploratory: highest kills − deaths 26.0% top-1. Tier C is 18.3% with the rating label, against
+  17.9% for the simple rule.
+- Lineup risk is unchanged: the previous match's five differ from who actually played in 18.0% of
+  Matches, but the MVP was among the ten candidates 99.4% of the time. The page lineup gives the
+  same hit rate (25.8%).
+
+**Earlier analysis (b), HLTV viewer vote ("Player of the match").** On 98% of scored S/A pages the
+box is a user vote, and it matches the top series rating 78% of the time. Top-1 23.7% [21.8, 25.9],
+top-3 51.9%. The model does not beat the simple rule (+0.9 pp [−0.5, +2.3]). 93.7% of vote MVPs
+come from the winning team.
 
 **Recommendation.**
 
@@ -170,12 +185,15 @@ hits 47%).
   real but modest variance: about 2 in 5 Bo3 picks land, and a 2-1 call is a fun contrarian
   gamble that pays about 25% of the time. Skip Bo5 scores until there is more data, or treat them
   the same way.
-- *MVP:* **mostly luck with one obvious heuristic** (pick the star of the team you think wins). It
-  is fun as a low-stakes side pick, but expect about 1 hit in 4. A "top-3" format (name three
-  players, score if the MVP is among them) lands about half the time and feels less random. Live
-  use needs the HLTV page after the vote settles (label) and a lineup at pick time; the
-  previous-match five are good enough (−1 pp). Neither needs a model: "best-rated player on the
-  favourite" is as good as the conditional logit.
+- *MVP (highest series rating):* **mostly luck with one obvious heuristic** (pick the best
+  player of the team you think wins). It is fun as a low-stakes side pick, but expect about 1 hit
+  in 4 (26%, against 10% at random). A "top-3" format (name three players, score if the MVP is
+  among them) lands about half the time (53%) and feels less random. The rating label needs no
+  vote and is settled as soon as HLTV posts series stats; ties are rare (2.4%) and the declared
+  rule settles them. The previous-match five are good enough for the candidate list (MVP among
+  them 99.4%). A model adds only about 1 pp over "best-rated player on the favourite", so the
+  game does not need one to set or explain the pick. If the operator prefers a date-stable
+  definition, highest ADR is a little easier to guess (28.5%) and less tied to the winner.
 
 <!-- generated by kbml.score_mvp_report: everything below is rewritten -->
 
@@ -297,18 +315,86 @@ Label agreement on S/A scored: POTM = top series rating in 78.2% of Matches ('vo
 
 Lineup risk (all groups): the previous match's five differ from the five who played in 18.0% of Matches (at least one team; 10.2% of teams); the lineup listed on the saved page differs in 0.8% (the page was fetched after the Match, so it mostly shows the five who played). 2.3% of teams had no previous HLTV match and used the page lineup.
 
-### Primary: POTM label, previous-five candidates, S/A scored (1756 Matches, all formats)
+Tie rule on S/A scored (1757 Matches): the top series rating is shared by two or more players in 42 Matches (2.4%); settled by maps played in 0, by ADR in 42, by kills − deaths in 0, by player id in 0. Rating versions of the labelled series: {'Rating 3.0': 1757}.
+
+### Primary (b′): highest series rating, previous-five candidates, S/A scored (1757 Matches, all formats)
 
 | Method | Top-1 [90%] | Top-3 [90%] | Δ top-1 vs best-rated on predicted winner [90%] |
 |---|---|---|---|
-| model (primary) | 23.7% [21.8, 25.9] | 51.9% [49.4, 54.5] | +0.9 pp [-0.5, +2.3] |
+| model | 26.0% [24.3, 27.8] | 52.9% [50.8, 55.3] | +1.2 pp [+0.1, +2.2] |
+| best prior-rated on predicted winner | 24.8% [23.0, 26.8] | 50.1% [47.4, 52.7] | — |
+| best prior-rated overall | 24.9% [23.4, 26.6] | 50.6% [48.6, 52.8] | +0.2 pp [-1.1, +1.4] |
+| uniform 1/10 (expected) | 9.9% [9.9, 10.0] | 29.8% [29.7, 29.9] | -14.8 pp [-16.9, -13.1] |
+
+**Rule (primary; Δ top-1, model − best prior-rated on predicted winner): +1.2 pp [+0.1, +2.2] → the model beats the simple rule.**
+
+MVP on the winning team: 88.3% [87.0, 89.4]; MVP among the candidates: 99.4%; model top-1 when the favourite won: 32.8%, when it lost: 13.0%; the model's pick is on the favourite in 88.7%.
+
+Calibration of the model's P(top-1 pick):
+
+| P(top-1) | Matches | Mean P | Hit |
+|---|---:|---:|---:|
+| 0.00–0.15 | 106 | 14.2% | 18.9% |
+| 0.15–0.20 | 825 | 17.5% | 19.9% |
+| 0.20–0.25 | 385 | 21.9% | 21.3% |
+| 0.25–0.30 | 119 | 27.1% | 26.1% |
+| 0.30–0.35 | 79 | 32.4% | 35.4% |
+| 0.35–0.45 | 161 | 40.6% | 51.6% |
+| 0.45–1.00 | 82 | 47.9% | 58.5% |
+
+Mean P(top-1) 23.1% against a top-1 hit rate of 26.0%. Mean log-loss of P(true MVP) (1e-6 when the MVP was not a candidate): 2.146 against uniform 2.303.
+
+| Format | Matches | Model top-1 | Best-rated on predicted winner top-1 | Model top-3 |
+|---|---:|---:|---:|---:|
+| bo1 | 240 | 22.1% | 20.4% | 45.0% |
+| bo3 | 1467 | 26.2% | 25.2% | 53.9% |
+| bo5 | 50 | 38.0% | 32.0% | 62.0% |
+
+### Secondary (b′): highest series ADR (date-stable), previous-five candidates, S/A scored (1757 Matches, all formats)
+
+| Method | Top-1 [90%] | Top-3 [90%] | Δ top-1 vs best-rated on predicted winner [90%] |
+|---|---|---|---|
+| model | 28.5% [26.7, 30.3] | 58.8% [57.0, 60.7] | +4.1 pp [+2.5, +5.7] |
+| best prior-rated on predicted winner | 24.4% [22.6, 26.2] | 51.4% [49.3, 53.6] | — |
+| best prior-rated overall | 24.5% [22.8, 26.4] | 52.0% [50.0, 54.0] | +0.2 pp [-1.1, +1.5] |
+| uniform 1/10 (expected) | 9.9% [9.9, 10.0] | 29.8% [29.7, 29.9] | -14.4 pp [-16.3, -12.6] |
+
+**Rule (secondary; Δ top-1, model − best prior-rated on predicted winner): +4.1 pp [+2.5, +5.7] → the model beats the simple rule.**
+
+MVP on the winning team: 80.9% [79.5, 82.3]; MVP among the candidates: 99.4%; model top-1 when the favourite won: 34.3%, when it lost: 17.3%; the model's pick is on the favourite in 83.1%.
+
+Calibration of the model's P(top-1 pick):
+
+| P(top-1) | Matches | Mean P | Hit |
+|---|---:|---:|---:|
+| 0.00–0.15 | 25 | 14.3% | 16.0% |
+| 0.15–0.20 | 397 | 18.3% | 19.6% |
+| 0.20–0.25 | 633 | 22.4% | 24.3% |
+| 0.25–0.30 | 308 | 27.1% | 28.6% |
+| 0.30–0.35 | 107 | 32.2% | 24.3% |
+| 0.35–0.45 | 165 | 39.6% | 43.6% |
+| 0.45–1.00 | 122 | 53.4% | 63.9% |
+
+Mean P(top-1) 26.5% against a top-1 hit rate of 28.5%. Mean log-loss of P(true MVP) (1e-6 when the MVP was not a candidate): 2.078 against uniform 2.303.
+
+| Format | Matches | Model top-1 | Best-rated on predicted winner top-1 | Model top-3 |
+|---|---:|---:|---:|---:|
+| bo1 | 240 | 20.4% | 20.0% | 51.2% |
+| bo3 | 1467 | 29.3% | 24.7% | 59.5% |
+| bo5 | 50 | 42.0% | 36.0% | 74.0% |
+
+### Earlier analysis (b): HLTV Player of the match (viewer vote), previous-five candidates, S/A scored (1756 Matches, all formats)
+
+| Method | Top-1 [90%] | Top-3 [90%] | Δ top-1 vs best-rated on predicted winner [90%] |
+|---|---|---|---|
+| model | 23.7% [21.8, 25.9] | 51.9% [49.4, 54.5] | +0.9 pp [-0.5, +2.3] |
 | best prior-rated on predicted winner | 22.8% [21.0, 24.8] | 49.0% [46.8, 51.4] | — |
 | best prior-rated overall | 22.7% [21.1, 24.4] | 49.2% [47.3, 51.3] | -0.2 pp [-1.4, +0.9] |
 | uniform 1/10 (expected) | 9.9% [9.9, 9.9] | 29.7% [29.6, 29.8] | -12.9 pp [-14.9, -11.1] |
 
-**Primary rule (Δ top-1, model − best prior-rated on predicted winner): +0.9 pp [-0.5, +2.3] → the model does not beat the simple rule measurably.**
+**Rule (earlier primary; Δ top-1, model − best prior-rated on predicted winner): +0.9 pp [-0.5, +2.3] → the model does not beat the simple rule measurably.**
 
-MVP on the winning team: 93.7%; MVP among the candidates: 99.0%; top-1 when the favourite won: 32.3%, when it lost: 7.4%; the model's pick is on the favourite in 89.9%.
+MVP on the winning team: 93.7% [92.6, 94.7]; MVP among the candidates: 99.0%; model top-1 when the favourite won: 32.3%, when it lost: 7.4%; the model's pick is on the favourite in 89.9%.
 
 Calibration of the model's P(top-1 pick):
 
@@ -319,11 +405,10 @@ Calibration of the model's P(top-1 pick):
 | 0.20–0.25 | 384 | 21.9% | 19.5% |
 | 0.25–0.30 | 121 | 27.1% | 35.5% |
 | 0.30–0.35 | 84 | 32.7% | 32.1% |
-| 0.35–1.00 | 260 | 44.7% | 46.9% |
+| 0.35–0.45 | 136 | 40.7% | 46.3% |
+| 0.45–1.00 | 124 | 49.0% | 47.6% |
 
-Mean log-loss of P(true MVP) (0 → 1e-6 when the MVP was not a candidate): 2.216 against uniform 2.303.
-
-By format (primary variant):
+Mean P(top-1) 23.7% against a top-1 hit rate of 23.7%. Mean log-loss of P(true MVP) (1e-6 when the MVP was not a candidate): 2.216 against uniform 2.303.
 
 | Format | Matches | Model top-1 | Best-rated on predicted winner top-1 | Model top-3 |
 |---|---:|---:|---:|---:|
@@ -331,10 +416,31 @@ By format (primary variant):
 | bo3 | 1466 | 24.4% | 23.3% | 52.4% |
 | bo5 | 50 | 32.0% | 28.0% | 62.0% |
 
+
 ### Label and candidate variants (exploratory)
 
 | Label / candidates | Group | Matches | MVP on winner | Model top-1 [90%] | Best-rated on predicted winner | Best-rated overall | Model top-3 | Δ top-1 vs best-rated on winner [90%] |
 |---|---|---:|---:|---|---:|---:|---:|---|
+| rating / prev | S/A scored | 1757 | 88.3% | 26.0% [24.3, 27.8] | 24.8% | 24.9% | 52.9% | +1.2 pp [+0.1, +2.2] |
+| rating / prev | S/A other | 366 | 88.3% | 21.6% [18.4, 24.5] | 23.0% | 24.0% | 50.0% | -1.4 pp [-3.2, +1.1] |
+| rating / prev | tier B | 221 | 85.1% | 21.7% [17.2, 28.5] | 20.4% | 15.8% | 52.9% | +1.4 pp [-1.4, +5.0] |
+| rating / prev | tier C | 4790 | 86.8% | 18.3% [17.3, 19.2] | 17.9% | 17.9% | 45.3% | +0.4 pp [-0.3, +1.2] |
+| rating / prev | qualifier | 278 | 86.7% | 20.1% [16.2, 24.2] | 21.6% | 20.1% | 48.6% | -1.4 pp [-3.5, +0.8] |
+| adr / prev | S/A scored | 1757 | 80.9% | 28.5% [26.7, 30.3] | 24.4% | 24.5% | 58.8% | +4.1 pp [+2.5, +5.7] |
+| adr / prev | S/A other | 366 | 82.0% | 26.0% [23.2, 29.1] | 24.9% | 25.1% | 54.1% | +1.1 pp [-1.6, +4.8] |
+| adr / prev | tier B | 221 | 80.1% | 28.1% [24.0, 33.0] | 20.4% | 18.6% | 56.1% | +7.7 pp [+5.1, +10.0] |
+| adr / prev | tier C | 4790 | 78.7% | 23.5% [22.3, 24.6] | 19.2% | 19.4% | 52.4% | +4.2 pp [+3.1, +5.3] |
+| adr / prev | qualifier | 278 | 80.6% | 24.5% [20.6, 28.1] | 24.5% | 22.3% | 56.5% | +0.0 pp [-2.9, +2.8] |
+| rating / page | S/A scored | 1757 | 88.3% | 25.8% [24.2, 27.6] | 24.7% | 24.9% | 53.3% | +1.1 pp [+0.0, +2.1] |
+| rating / page | S/A other | 366 | 88.3% | 22.4% [18.9, 25.4] | 23.2% | 24.0% | 50.3% | -0.8 pp [-2.5, +1.4] |
+| rating / page | tier B | 221 | 85.1% | 21.3% [17.0, 27.8] | 20.8% | 17.2% | 52.9% | +0.5 pp [-2.3, +4.2] |
+| rating / page | tier C | 4789 | 86.8% | 18.7% [17.7, 19.6] | 18.2% | 18.3% | 46.3% | +0.5 pp [-0.3, +1.3] |
+| rating / page | qualifier | 278 | 86.7% | 20.5% [16.5, 24.5] | 21.9% | 20.5% | 47.5% | -1.4 pp [-3.5, +0.8] |
+| kd / prev | S/A scored | 1757 | 88.1% | 26.0% [23.8, 28.4] | 24.0% | 23.1% | 58.9% | +2.0 pp [+0.5, +3.6] |
+| kd / prev | S/A other | 366 | 87.7% | 22.4% [17.8, 26.6] | 20.5% | 21.3% | 52.7% | +1.9 pp [+0.0, +3.9] |
+| kd / prev | tier B | 221 | 85.5% | 25.8% [21.3, 30.5] | 19.5% | 15.8% | 53.4% | +6.3 pp [+0.7, +12.1] |
+| kd / prev | tier C | 4790 | 85.8% | 23.4% [22.4, 24.4] | 20.1% | 19.2% | 52.3% | +3.4 pp [+2.2, +4.6] |
+| kd / prev | qualifier | 278 | 84.2% | 24.8% [20.8, 29.1] | 21.9% | 18.7% | 54.3% | +2.9 pp [-0.7, +7.0] |
 | potm / prev | S/A scored | 1756 | 93.7% | 23.7% [21.8, 25.9] | 22.8% | 22.7% | 51.9% | +0.9 pp [-0.5, +2.3] |
 | potm / prev | S/A other | 366 | 92.1% | 22.1% [18.3, 27.0] | 21.9% | 23.5% | 47.0% | +0.3 pp [-2.2, +3.4] |
 | potm / prev | tier B | 221 | 87.8% | 22.6% [18.5, 28.9] | 20.4% | 15.8% | 52.0% | +2.3 pp [-1.2, +6.4] |
@@ -345,21 +451,6 @@ By format (primary variant):
 | potm / page | tier B | 221 | 87.8% | 21.3% [16.8, 27.6] | 20.8% | 17.2% | 52.5% | +0.5 pp [-2.9, +4.7] |
 | potm / page | tier C | 4709 | 86.9% | 18.3% [17.3, 19.3] | 18.3% | 18.2% | 46.3% | +0.0 pp [-0.8, +0.8] |
 | potm / page | qualifier | 277 | 91.7% | 22.0% [18.0, 26.0] | 20.6% | 19.5% | 52.3% | +1.4 pp [-1.4, +4.2] |
-| rating / prev | S/A scored | 1757 | 88.3% | 26.0% [24.3, 27.8] | 24.8% | 24.9% | 52.9% | +1.2 pp [+0.1, +2.2] |
-| rating / prev | S/A other | 366 | 88.3% | 21.6% [18.4, 24.5] | 23.0% | 24.0% | 50.0% | -1.4 pp [-3.2, +1.1] |
-| rating / prev | tier B | 221 | 85.1% | 21.7% [17.2, 28.5] | 20.4% | 15.8% | 52.9% | +1.4 pp [-1.4, +5.0] |
-| rating / prev | tier C | 4790 | 86.8% | 18.3% [17.3, 19.2] | 17.9% | 17.9% | 45.3% | +0.4 pp [-0.3, +1.2] |
-| rating / prev | qualifier | 278 | 86.7% | 20.1% [16.2, 24.2] | 21.6% | 20.1% | 48.6% | -1.4 pp [-3.5, +0.8] |
-| adr / prev | S/A scored | 1757 | 80.9% | 28.5% [26.7, 30.3] | 24.4% | 24.5% | 58.8% | +4.1 pp [+2.5, +5.7] |
-| adr / prev | S/A other | 366 | 82.0% | 26.0% [23.2, 29.1] | 24.9% | 25.1% | 54.1% | +1.1 pp [-1.6, +4.8] |
-| adr / prev | tier B | 221 | 80.1% | 27.6% [23.4, 32.8] | 19.9% | 18.1% | 56.1% | +7.7 pp [+5.1, +10.0] |
-| adr / prev | tier C | 4790 | 78.7% | 23.5% [22.3, 24.6] | 19.2% | 19.4% | 52.4% | +4.2 pp [+3.1, +5.3] |
-| adr / prev | qualifier | 278 | 80.6% | 24.5% [20.6, 28.1] | 24.5% | 22.3% | 56.5% | +0.0 pp [-2.9, +2.8] |
-| kd / prev | S/A scored | 1757 | 88.1% | 26.0% [23.8, 28.4] | 24.0% | 23.1% | 58.9% | +2.0 pp [+0.5, +3.6] |
-| kd / prev | S/A other | 366 | 87.7% | 22.4% [17.8, 26.6] | 20.5% | 21.3% | 52.7% | +1.9 pp [+0.0, +3.9] |
-| kd / prev | tier B | 221 | 85.5% | 25.8% [21.3, 30.5] | 19.5% | 15.8% | 53.4% | +6.3 pp [+0.7, +12.1] |
-| kd / prev | tier C | 4790 | 85.8% | 23.4% [22.4, 24.4] | 20.1% | 19.2% | 52.3% | +3.4 pp [+2.2, +4.6] |
-| kd / prev | qualifier | 278 | 84.2% | 24.8% [20.8, 29.1] | 21.9% | 18.7% | 54.3% | +2.9 pp [-0.7, +7.0] |
 
-Rows where the conditional logit had fewer than 200 earlier labelled Matches (early Events) rank a team's candidates by decayed rating instead (softmax of 10 × rating): S/A other 32.0%, S/A scored 0.0%, qualifier 31.4%, tier B 0.0%, tier C 0.0%.
+Rows where the conditional logit had fewer than 200 earlier labelled Matches (early Events) rank a team's candidates by decayed rating instead (softmax of 10 × rating): S/A other 32.0%, S/A scored 0.0%, qualifier 31.3%, tier B 0.0%, tier C 0.0%.
 

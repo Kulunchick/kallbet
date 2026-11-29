@@ -87,3 +87,13 @@ def test_conditional_logit_learns_a_clear_preference():
 
 def test_boundary_is_the_holdout_instant():
     assert BOUNDARY == T.parse("2026-11-25T23:46:46Z")
+
+
+def test_rating_label_tie_rule_maps_then_adr():
+    g = pd.DataFrame({"player_id": [5, 3, 9, 1], "rating": [1.30, 1.30, 1.30, 1.10], "maps": [2, 3, 3, 3],
+                      "adr": [90.0, 80.0, 85.0, 99.0], "kd": [10, 12, 5, 20]})
+    assert mvp._top(g, mvp.RATING_ORDER) == 9  # 3 maps beats 2; then ADR 85 > 80
+    assert mvp.tie_step(g) == "adr"
+    assert mvp.tie_step(g.assign(maps=[3, 2, 2, 2])) == "maps"
+    assert mvp.tie_step(g.assign(rating=[1.4, 1.3, 1.3, 1.1])) == "none"
+    assert mvp._top(g.assign(adr=[90.0, 85.0, 85.0, 99.0], kd=[10, 5, 5, 20]), mvp.RATING_ORDER) == 3  # then lower id
