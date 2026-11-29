@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use tracing::info;
 
 pub const USAGE: &str = "usage: kallbet-ai lab [--archive DIR] [--out DIR] [--seed N] \
-[--resamples N] [--signal NAME]... [--catch-up-trials N] [--pickem-simulations N] [--tiers s,a] [--train-tiers s,a] [--include-qualifiers] \
+[--resamples N] [--signal NAME]... [--catch-up-trials N] [--catch-up-dp [--catch-up-allow-raw-anchor]] [--pickem-simulations N] [--tiers s,a] [--train-tiers s,a] [--include-qualifiers] \
 [--llm FILE --budget NAME=RUNS...] [--answers FILE] [--training-cutoff RFC3339]";
 
 #[derive(Debug, PartialEq)]
@@ -40,6 +40,10 @@ pub struct Options {
     pub signals: Vec<String>,
     /// Paired trials of the catch-up experiment.
     pub catch_up_trials: usize,
+    /// Also write `catch-up-dp.md`, the DP catch-up policy's report (ticket #73).
+    pub catch_up_dp: bool,
+    /// Let the DP run on the raw anchor (a control: the research found it gains nothing).
+    pub catch_up_allow_raw_anchor: bool,
     /// Swiss Monte-Carlo runs per Pick'em of the Pick'em comparison.
     pub pickem_simulations: usize,
     pub llm: super::llm::Options,
@@ -55,6 +59,8 @@ impl Default for Options {
             resamples: None,
             signals: vec![],
             catch_up_trials: 2000,
+            catch_up_dp: false,
+            catch_up_allow_raw_anchor: false,
             pickem_simulations: super::pickem::PickemOptions::default().simulations,
             llm: Default::default(),
             tiers: Default::default(),
@@ -88,6 +94,8 @@ pub fn parse(args: &[String]) -> Result<Options> {
             "--tiers" => o.tiers.evaluate = Some(super::runner::TierFilter::parse(&value()?)?),
             "--train-tiers" => o.tiers.train = Some(super::runner::TierFilter::parse(&value()?)?),
             "--catch-up-trials" => o.catch_up_trials = value()?.parse()?,
+            "--catch-up-dp" => o.catch_up_dp = true,
+            "--catch-up-allow-raw-anchor" => o.catch_up_allow_raw_anchor = true,
             "--pickem-simulations" => o.pickem_simulations = value()?.parse()?,
             flag if super::llm::FLAGS.contains(&flag) => o.llm.set(flag, value()?)?,
             other => return Err(format!("unknown lab option {other:?}\n{USAGE}").into()),
@@ -165,6 +173,14 @@ pub async fn run(args: &[String]) -> Result<String> {
     record_lab_run(&audit, started_at, SystemClock.now(), &outcome.report).await?;
     let report = &outcome.report;
     std::fs::write(o.out.join("catch-up.md"), leagues)?;
+    if o.catch_up_dp {
+        let cfg = crate::catchup::CatchUpConfig {
+            allow_raw_anchor: o.catch_up_allow_raw_anchor,
+            ..Default::default()
+        };
+        let dp = super::leagues::dp_report(&lab, lab.protocol.seed, o.catch_up_trials, &cfg).await?;
+        std::fs::write(o.out.join("catch-up-dp.md"), dp)?;
+    }
     super::llm::write(&mut lab, track.as_ref(), &o.llm, &o.out).await?;
     std::fs::write(
         o.out.join("report.md"),

@@ -195,6 +195,16 @@ impl LeaguePlatform for HttpPlatform {
             })
             .collect())
     }
+    async fn standing(&self, token: &str, league: i64) -> Result<Option<Standing>> {
+        let get = |path: String| {
+            let req = self.client.get(self.url(&path)).bearer_auth(token);
+            async move { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(send(req).await?.json::<serde_json::Value>().await?) }
+        };
+        let me = get("me".into()).await?;
+        let board = get(format!("leagues/{league}/leaderboard")).await?;
+        let view = get(format!("leagues/{league}/matches")).await?;
+        Ok(parse_standing(&me, &board, &view))
+    }
     async fn submit(&self, token: &str, league: i64, game: i64, pick: &Prediction) -> Result<()> {
         send(
             self.client
@@ -359,5 +369,61 @@ impl LeaguePlatform for HttpPlatform {
         }
         checked(res)?;
         Ok(true)
+    }
+}
+
+/// The bot's standing from `GET /me`, the Leaderboard and the Match view.
+/// `None` when the bot is not on the Leaderboard.
+pub(crate) fn parse_standing(
+    me: &serde_json::Value,
+    board: &serde_json::Value,
+    view: &serde_json::Value,
+) -> Option<Standing> {
+    let id = me["id"].as_i64()?;
+    let mut own = None;
+    let mut opponents = Vec::new();
+    for row in board["rows"].as_array()? {
+        let points = row["points"].as_i64()?;
+        if row["user_id"].as_i64()? == id {
+            own = Some(points);
+        } else {
+            opponents.push(points);
+        }
+    }
+    let unpublished = view["stages"]
+        .as_array()?
+        .iter()
+        .flat_map(|s| s["groups"].as_array().into_iter().flatten())
+        .flat_map(|g| g["matches"].as_array().into_iter().flatten())
+        .filter(|m| matches!(m["status"].as_str(), Some("upcoming" | "live")))
+        .count();
+    Some(Standing {
+        own: own?,
+        opponents,
+        unpublished,
+    })
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn standing_from_the_three_responses() {
+        let me = json!({"id": 7});
+        let board = json!({"rows": [
+            {"place": 1, "user_id": 3, "points": 5},
+            {"place": 2, "user_id": 7, "points": 4},
+            {"place": 3, "user_id": 9, "points": 1},
+        ]});
+        let view = json!({"stages": [{"groups": [{"matches": [
+            {"status": "finished"}, {"status": "upcoming"}, {"status": "live"}, {"status": "cancelled"}
+        ]}]}]});
+        assert_eq!(
+            parse_standing(&me, &board, &view),
+            Some(Standing { own: 4, opponents: vec![5, 1], unpublished: 2 })
+        );
+        assert_eq!(parse_standing(&json!({"id": 1}), &board, &view), None);
     }
 }

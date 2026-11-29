@@ -35,6 +35,19 @@ pub enum Join {
     LeagueArchived,
 }
 
+/// A League's published standing, as a Member sees it: what the catch-up
+/// policy may know (never another Member's pick of a Match before its start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// The bot's published Match Points.
+    pub own: i64,
+    /// Every other Member's published Match Points.
+    pub opponents: Vec<i64>,
+    /// Matches of the League's view whose result is not published yet
+    /// (upcoming or live), the Match being decided included.
+    pub unpublished: usize,
+}
+
 #[async_trait::async_trait]
 pub trait LeaguePlatform: Send + Sync {
     async fn login(&self, bot: &BotProfile) -> Result<String>;
@@ -55,5 +68,11 @@ pub trait LeaguePlatform: Send + Sync {
     ) -> Result<bool> {
         let _ = (token, league, stage, payload);
         Ok(false)
+    }
+    /// The League's published standing (`GET /leagues/{id}/leaderboard`) and
+    /// how many results are still to come. `None`: this platform gives none.
+    async fn standing(&self, token: &str, league: i64) -> Result<Option<Standing>> {
+        let _ = (token, league);
+        Ok(None)
     }
 }
