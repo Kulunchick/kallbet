@@ -32,6 +32,8 @@ pub enum OnFailure {
 pub struct Sidecar {
     pub bots: Vec<BotProfile>,
     pub(crate) promotions: std::collections::HashMap<String, crate::promotion::Promotion>,
+    /// Bots that opted into the DP catch-up policy (ticket #73), by bot key.
+    pub(crate) catch_ups: std::collections::HashMap<String, crate::catchup::CatchUpConfig>,
     pub audit: Audit,
     pub ports: Ports,
     pub on_failure: OnFailure,
@@ -58,6 +60,7 @@ impl Sidecar {
         Self {
             bots,
             promotions: Default::default(),
+            catch_ups: Default::default(),
             audit,
             ports,
             on_failure: OnFailure::Isolate,
@@ -208,7 +211,7 @@ impl Sidecar {
                     continue;
                 }
             };
-            for (game, has_pick) in matches {
+            for (game, has_pick) in matches.iter().cloned() {
                 let until = game.scheduled_start.map(|start| start - now);
                 if until.is_some_and(|d| d <= HARD_LOCK_LEAD) {
                     continue;
@@ -224,7 +227,10 @@ impl Sidecar {
                     match_id: Some(game.id),
                     ..at
                 };
-                match self.predict(bot, token, league, game, tier, now).await {
+                match self
+                    .predict(bot, token, league, game, tier, now, &matches)
+                    .await
+                {
                     Ok(n) => submitted += n,
                     Err(e) => self.failed(bot, now, "predict", at, e).await?,
                 }
@@ -250,6 +256,7 @@ impl Sidecar {
             .transpose()
             .map_err(|_| LlmError::InvalidOutput)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn predict(
         &self,
         bot: &BotProfile,
@@ -258,6 +265,7 @@ impl Sidecar {
         game: Match,
         tier: Tier,
         now: Instant,
+        listed: &[(Match, bool)],
     ) -> Result<usize> {
         let (now, market) = self
             .ports
@@ -324,6 +332,24 @@ impl Sidecar {
                     unreachable!()
                 };
                 let pick = promotion.prediction(view, live, tier)?;
+                let pick = match (pick, self.catch_ups.get(&bot.bot_key)) {
+                    (Some(pick), Some(cfg)) => {
+                        let run = crate::catchup_live::Run {
+                            bot,
+                            cfg,
+                            token,
+                            league,
+                            promotion,
+                            view,
+                            live,
+                            listed,
+                            tier,
+                            now,
+                        };
+                        Some(self.catch_up(run, pick).await?)
+                    }
+                    (pick, _) => pick,
+                };
                 self.audit.decide(run_id, pick.as_ref()).await?;
                 let Some(pick) = pick else { return Ok(0) };
                 pick

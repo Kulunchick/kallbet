@@ -236,6 +236,226 @@ pub async fn report(lab: &Lab, seed: u64, trials: usize) -> Result<String> {
     Ok(out)
 }
 
+
+// ---------------------------------------------------------------- DP catch-up (ticket #73)
+
+use crate::catchup::{self, Calibration, CatchUpConfig, Input, MatchTypes, Situation};
+
+/// Fewer scored Matches in earlier Events than this: the prior's uniform grid.
+const MIN_TYPE_MATCHES: usize = 100;
+
+struct DpFinish {
+    places: [usize; 2],
+    flips: usize,
+}
+
+/// Match types of one Event from the Events that ended before it began
+/// (walk-forward), as the reference's `match_types`.
+fn walk_forward_types(events: &[Vec<Game>], drawn: usize, model: Model) -> MatchTypes {
+    let begin = events[drawn][0].cutoff;
+    let (mut qs, mut none) = (Vec::new(), Vec::new());
+    for (i, event) in events.iter().enumerate() {
+        let end = event.iter().map(|g| g.known.unwrap_or(g.cutoff)).max();
+        if i == drawn || end.is_none_or(|end| end >= begin) {
+            continue;
+        }
+        for g in event {
+            let Some(p) = g.anchor else { continue };
+            let consensus = match model {
+                Model::Follower(_) => g.anchor,
+                Model::Market => g.market,
+            };
+            match consensus {
+                Some(c) => qs.push(if c >= 0.5 { p } else { 1.0 - p }),
+                None => none.push(p.max(1.0 - p)),
+            }
+        }
+    }
+    if qs.len() + none.len() < MIN_TYPE_MATCHES {
+        return MatchTypes::prior();
+    }
+    MatchTypes::from_q(&qs, &none, 40)
+}
+
+/// `simulate` with slot 1 playing the DP instead of the 40-60 rule. The random
+/// draws are consumed exactly as in `simulate`.
+fn simulate_dp(
+    games: &[Game],
+    size: usize,
+    model: Model,
+    rng: &mut SeededRng,
+    tables: &catchup::Tables,
+) -> DpFinish {
+    let mut final_points = vec![0_i64; size + 1];
+    let mut visible = vec![0_i64; size + 1];
+    let mut pending = BTreeMap::<(Instant, usize), Vec<usize>>::new();
+    let mut published = 0;
+    let mut flips = 0;
+    for (index, g) in games.iter().enumerate() {
+        while pending
+            .first_key_value()
+            .is_some_and(|((end, _), _)| *end < g.cutoff)
+        {
+            for member in pending.pop_first().unwrap().1 {
+                visible[member] += 1;
+            }
+            published += 1;
+        }
+        let plain = g.anchor.map(|p| p >= 0.5);
+        let consensus = match model {
+            Model::Follower(_) => g.anchor,
+            Model::Market => g.market,
+        }
+        .map(|c| c >= 0.5);
+        let sit = Situation::of(visible[1], &visible[2..], games.len() - published);
+        let dp = match (g.anchor, sit) {
+            (Some(p), Some(sit)) => {
+                let flip = catchup::flips(tables, &sit, p, consensus);
+                flips += usize::from(flip);
+                Some((p >= 0.5) ^ flip)
+            }
+            _ => plain,
+        };
+        let picks = [plain, dp]
+            .into_iter()
+            .chain((1..size).map(|_| model.pick(g, rng)));
+        let mut correct = Vec::new();
+        for (member, pick) in picks.enumerate() {
+            if pick == Some(g.won) {
+                final_points[member] += 1;
+                correct.push(member);
+            }
+        }
+        if let Some(end) = g.known {
+            pending.insert((end, index), correct);
+        }
+    }
+    let place = |points| 1 + final_points[2..].iter().filter(|&&o| o > points).count();
+    DpFinish {
+        places: [place(final_points[0]), place(final_points[1])],
+        flips,
+    }
+}
+
+/// The DP catch-up policy against the plain bot in simulated Leagues. The lab
+/// has no calibrated probability yet (the forecaster, ticket #72), so the DP's
+/// input is the raw anchor: `cfg.allow_raw_anchor` must say so, otherwise the
+/// DP is refused as in the live sidecar, and the report says that.
+pub async fn dp_report(
+    lab: &Lab,
+    seed: u64,
+    trials: usize,
+    cfg: &CatchUpConfig,
+) -> Result<String> {
+    if trials == 0 {
+        return Err("league experiment needs at least one trial".into());
+    }
+    if !cfg.allow_raw_anchor {
+        // The same gate as the live policy.
+        let raw = Input {
+            p: 0.5,
+            anchor: Some(0.5),
+            calibration: Calibration::RawAnchor,
+        };
+        let sit = Situation::of(0, &[1], 1).unwrap();
+        let why = catchup::decide(cfg, &raw, &sit, 1, &MatchTypes::prior()).unwrap_err();
+        return Ok(format!(
+            "# Catch-up mode, DP policy\n\nNot run ({why:?}). The DP only helps with calibrated probabilities (research/ml/CATCHUP.md: with the over-confident anchor it gains nothing), and the lab's only probability is the raw anchor. Allow the raw anchor to see that control, or supply calibrated probabilities (the forecaster, ticket #72).\n"
+        ));
+    }
+    let mut events = BTreeMap::<i64, Vec<Game>>::new();
+    let holdout_stages = lab.holdout_stages();
+    let hidden = lab.holdout_matches(&holdout_stages);
+    for stage in &lab.archive.stages {
+        if holdout_stages.contains(&stage.id) {
+            continue;
+        }
+        for m in &stage.matches {
+            let v = lab.view(stage, m, None, &hidden).await?;
+            events.entry(stage.event_id).or_default().push(Game {
+                cutoff: m.cutoff(),
+                known: m.known_finish(),
+                anchor: v.anchor()?,
+                market: v.market()?,
+                won: m.winner == m.game.team_a.id,
+            });
+        }
+    }
+    let mut events: Vec<_> = events.into_values().collect();
+    if events.is_empty() {
+        return Ok("# Catch-up mode, DP policy\n\nNot testable. No scored Matches.\n".into());
+    }
+    for event in &mut events {
+        event.sort_by_key(|g| g.cutoff);
+    }
+    let digest = &lab.archive.digest;
+    let mut out = format!(
+        "# Catch-up mode, DP policy\n\nArchive SHA-256 `{digest}`. Seed {seed}. {trials} paired trials per row, as in the 40-60 report. The DP (`catchup::decide`, a port of `catchup_dp.py`) sees what a live bot knows: the published standing and the Matches whose result is not yet published. Its probability is the **raw anchor** (explicitly allowed): the research found the DP gains nothing with it, so this is a control, not a promotion. Match types come from Events that ended before the drawn Event began (the uniform prior while fewer than {MIN_TYPE_MATCHES} Matches exist). Brackets are pointwise 90% Hoeffding intervals (Monte Carlo only).\n"
+    );
+    for (label, model, noise) in [
+        ("Favourite follower (10% noise)", Model::Follower(0.1), 0.1),
+        ("Favourite follower (25% noise)", Model::Follower(0.25), 0.25),
+        ("Market only", Model::Market, 0.0),
+    ] {
+        writeln!(
+            out,
+            "\n## {label}\n\n| Members | Policy | First place probability | Expected place | Flips per League |\n|---:|---|---:|---:|---:|"
+        )?;
+        for size in [4, 12] {
+            let mut cache = BTreeMap::<usize, catchup::Tables>::new();
+            let mut rng = SeededRng::new(seed);
+            let mut all = Totals::default();
+            let mut flips = 0;
+            for _ in 0..trials {
+                let event = (rng.next_f64() * events.len() as f64) as usize;
+                let tables = cache.entry(event).or_insert_with(|| {
+                    catchup::Tables::build(
+                        size - 1,
+                        noise,
+                        &walk_forward_types(&events, event, model),
+                        events[event].len(),
+                    )
+                });
+                let f = simulate_dp(&events[event], size, model, &mut rng, tables);
+                all.add(&Finish {
+                    #[cfg(test)]
+                    points: [0, 0],
+                    places: f.places,
+                    first_change: None,
+                });
+                flips += f.flips;
+            }
+            for (i, policy) in ["plain", "dp"].iter().enumerate() {
+                let flipped = if i == 1 {
+                    format!("{:.2}", flips as f64 / trials as f64)
+                } else {
+                    "—".into()
+                };
+                writeln!(
+                    out,
+                    "| {size} | {policy} | {} | {} | {flipped} |",
+                    display(all.interval(all.first[i] as f64, 0., 1.)),
+                    display(all.interval(all.place[i] as f64, 1., size as f64)),
+                )?;
+            }
+            let delta = all.interval(all.first[1] as f64 - all.first[0] as f64, -1., 1.);
+            let verdict = if delta.1 > 0. {
+                "higher"
+            } else if delta.2 < 0. {
+                "lower"
+            } else {
+                "inconclusive"
+            };
+            writeln!(
+                out,
+                "| {size} | dp − plain | {} | | {verdict} |",
+                display(delta)
+            )?;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
