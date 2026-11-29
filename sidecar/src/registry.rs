@@ -59,7 +59,21 @@ impl Sidecar {
             )?,
             policy: Arc::new(ConfiguredPolicy),
         };
+        // The forecaster's features (#69): only a sidecar with a Forecaster bot
+        // opens the store, so the default profile is unchanged.
+        let feature_store: Option<Arc<dyn crate::forecaster::live::FeatureSource>> =
+            if forecasters.is_empty() {
+                None
+            } else {
+                let path = config.feature_store.as_ref().unwrap_or(&config.audit_file);
+                Some(Arc::new(
+                    adapters::feature_store::SqliteFeatureStore::open(path).await?,
+                ))
+            };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
+        if let Some(store) = feature_store {
+            sidecar.feature_store = store;
+        }
         sidecar.promotions = promotions;
         sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;

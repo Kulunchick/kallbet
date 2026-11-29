@@ -112,6 +112,19 @@ impl std::fmt::Display for Fallback {
 #[async_trait::async_trait]
 pub trait FeatureSource: Send + Sync {
     async fn rows(&self, request: &FeatureRequest) -> Result<FeatureRows>;
+    /// [`FeatureStore::record_market`]; by default nothing is kept.
+    async fn record_market(
+        &self,
+        _request: &FeatureRequest,
+        _quote: &Observation<f64>,
+        _source: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// [`FeatureStore::event_tier`]; by default unknown.
+    async fn event_tier(&self, _teams: &[String; 2], _start: i64) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -119,10 +132,21 @@ impl<S: FeatureStore> FeatureSource for S {
     async fn rows(&self, request: &FeatureRequest) -> Result<FeatureRows> {
         Ok(self.feature_rows(request).await?)
     }
+    async fn record_market(
+        &self,
+        request: &FeatureRequest,
+        quote: &Observation<f64>,
+        source: &str,
+    ) -> Result<bool> {
+        Ok(FeatureStore::record_market(self, request, quote, source).await?)
+    }
+    async fn event_tier(&self, teams: &[String; 2], start: i64) -> Result<Option<String>> {
+        Ok(FeatureStore::event_tier(self, teams, start).await?)
+    }
 }
 
-/// The store until the SQLite adapter (#69) is wired: it has no rows, so every
-/// Match falls back to the anchor with "missing inputs".
+/// The store of a sidecar without a `Forecaster` bot: it has no rows, so a
+/// Match would fall back to the anchor with "missing inputs".
 pub struct NoFeatureStore;
 
 #[derive(Debug, thiserror::Error)]
@@ -320,18 +344,45 @@ impl LiveForecaster {
         if let Err(why) = &self.models {
             return Ok(Err(why.clone()));
         }
-        let request = self.request(game, cutoff);
+        let mut request = self.request(game, cutoff);
+        // The Event tier as PandaScore lists it, else the bot's configured one.
+        let start = game
+            .scheduled_start
+            .unwrap_or(cutoff + crate::HARD_LOCK_LEAD)
+            .timestamp_micros();
+        match store.event_tier(&request.teams, start).await {
+            Ok(Some(tier)) => request.tier = Some(tier),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "event tier not read; the configured tier is used")
+            }
+        }
+        // The live quote is kept in the store first, so the features read it
+        // as any other row (only rows observed strictly before the cutoff).
+        let quote = match market {
+            Some(q) => Some(Observation {
+                observed_at: q.observed_at().timestamp_micros(),
+                value: *q.at(cutoff)?,
+            }),
+            None => None,
+        };
+        let mut kept = false;
+        if let Some(quote) = &quote {
+            match store.record_market(&request, quote, "live").await {
+                Ok(k) => kept = k,
+                Err(e) => {
+                    tracing::warn!(error = %e, "live market quote not kept in the feature store")
+                }
+            }
+        }
         let mut rows = match store.rows(&request).await {
             Ok(rows) => rows,
             Err(e) => {
                 return Ok(Err(Fallback::MissingInputs(format!("feature store: {e}"))));
             }
         };
-        if let Some(quote) = market {
-            rows.market.push(Observation {
-                observed_at: quote.observed_at().timestamp_micros(),
-                value: *quote.at(cutoff)?,
-            });
+        if let Some(quote) = quote.filter(|_| !kept) {
+            rows.market.push(quote);
         }
         Ok(self.forecast_rows(&request, &rows))
     }

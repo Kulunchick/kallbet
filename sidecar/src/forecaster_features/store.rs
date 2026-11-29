@@ -10,7 +10,9 @@ pub type Timestamp = i64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureRequest {
-    /// No id for a hypothetical pairing.
+    /// The Match id: live, the KallBet Match id (HLTV's match id, or a
+    /// negative local id); in research replays, PandaScore's. No id for a
+    /// hypothetical pairing.
     pub match_id: Option<i64>,
     pub cutoff: Timestamp,
     pub teams: [String; 2],
@@ -104,4 +106,28 @@ pub trait FeatureStore: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     async fn feature_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, Self::Error>;
+
+    /// Keeps a live market quote for the request's Match (series probability
+    /// for `request.teams[0]`, observed at `quote.observed_at`), so that this
+    /// and later requests read it like any stored row, visible only to
+    /// cutoffs after it. `Ok(false)`: this store does not keep them.
+    async fn record_market(
+        &self,
+        _request: &FeatureRequest,
+        _quote: &Observation<f64>,
+        _source: &str,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// The Event tier (`s`, `a`, `b`, `c`, ...) of the Match `teams` play
+    /// around `start` (Scheduled Start, UTC microseconds), when the store
+    /// knows it (PandaScore's tournament tier).
+    async fn event_tier(
+        &self,
+        _teams: &[String; 2],
+        _start: Timestamp,
+    ) -> Result<Option<String>, Self::Error> {
+        Ok(None)
+    }
 }

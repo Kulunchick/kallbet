@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! backfill --archive DIR     import the research archive once (read-only; idempotent)
-//! collect [--loop SECONDS]   PandaScore finished Matches (PANDASCORE_TOKEN) and, with
+//! collect [--loop SECONDS]   PandaScore finished and upcoming Matches (PANDASCORE_TOKEN) and, with
 //!                            SIDECAR_HLTV_ENABLED=true, HLTV pages through the shared client
 //! counts                     rows per table and the collector state
 //! ```
@@ -136,6 +136,13 @@ pub async fn run(args: &[String]) -> Result<String> {
                     Ok(r) => info!(?r, "PandaScore collect pass"),
                     Err(e) if every.is_some() => {
                         error!(error = %e, "PandaScore collect pass failed")
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                match collect::collect_upcoming(&store, &source, now, &settings).await {
+                    Ok(r) => info!(?r, "PandaScore upcoming pass"),
+                    Err(e) if every.is_some() => {
+                        error!(error = %e, "PandaScore upcoming pass failed")
                     }
                     Err(e) => return Err(e.into()),
                 }

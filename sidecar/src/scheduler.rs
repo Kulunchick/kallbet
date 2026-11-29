@@ -37,8 +37,8 @@ pub struct Sidecar {
     /// Bots on the `Forecaster` policy (ticket #72), by bot key.
     pub(crate) forecasters:
         std::collections::HashMap<String, crate::forecaster::live::LiveForecaster>,
-    /// The forecaster's feature store. Until the SQLite adapter (#69) is wired
-    /// it has no rows, and a `Forecaster` bot's Matches fall back to the anchor.
+    /// The forecaster's feature store: `SqliteFeatureStore` (#69) when a bot
+    /// runs the `Forecaster` policy (`Config::feature_store`), else none.
     pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
     pub audit: Audit,
     pub ports: Ports,

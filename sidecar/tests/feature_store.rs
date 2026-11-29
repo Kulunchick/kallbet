@@ -672,6 +672,9 @@ impl PandaScoreSource for FakePanda {
             .cloned()
             .unwrap_or_default())
     }
+    async fn upcoming_matches(&self, _: u32) -> Result<Vec<Value>, CollectError> {
+        Ok(vec![])
+    }
 }
 
 #[tokio::test]

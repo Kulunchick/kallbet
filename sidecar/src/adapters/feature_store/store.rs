@@ -84,6 +84,18 @@ pub struct FinishedMatch {
     pub finished_at: Option<Timestamp>,
 }
 
+/// A PandaScore Match not finished yet (its two teams known), for the tier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpcomingMatch {
+    pub match_id: i64,
+    pub tournament_id: Option<i64>,
+    pub serie_id: Option<i64>,
+    pub tier: Option<String>,
+    pub teams: [Side; 2],
+    pub format: Option<Format>,
+    pub scheduled_at: Timestamp,
+}
+
 /// A parsed HLTV match record, ready to store.
 #[derive(Debug, Clone)]
 pub struct StoredRecord {
@@ -264,6 +276,49 @@ impl SqliteFeatureStore {
             q.build().execute(&mut *tx).await?;
         }
         let inserted = Self::count(&mut tx, "SELECT count(*) FROM fs_matches").await? - before;
+        self.bump(&mut tx).await?;
+        tx.commit().await?;
+        Ok(Upsert {
+            inserted,
+            updated: rows.len() as u64 - inserted,
+        })
+    }
+
+    pub async fn upsert_upcoming(
+        &self,
+        rows: &[UpcomingMatch],
+        fetched_at: Timestamp,
+    ) -> Result<Upsert, StoreError> {
+        let mut tx = self.db.begin().await?;
+        let before = Self::count(&mut tx, "SELECT count(*) FROM fs_upcoming_matches").await?;
+        for chunk in rows.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO fs_upcoming_matches(match_id, tournament_id, serie_id, tier, team_a, team_a_key,
+                    team_b, team_b_key, format, scheduled_at, fetched_at) ",
+            );
+            q.push_values(chunk, |mut b, m| {
+                b.push_bind(m.match_id)
+                    .push_bind(m.tournament_id)
+                    .push_bind(m.serie_id)
+                    .push_bind(m.tier.clone())
+                    .push_bind(m.teams[0].name.clone())
+                    .push_bind(m.teams[0].key.clone())
+                    .push_bind(m.teams[1].name.clone())
+                    .push_bind(m.teams[1].key.clone())
+                    .push_bind(m.format.map(format_name))
+                    .push_bind(m.scheduled_at)
+                    .push_bind(fetched_at);
+            });
+            q.push(
+                " ON CONFLICT(match_id) DO UPDATE SET tournament_id=excluded.tournament_id,
+                    serie_id=excluded.serie_id, tier=excluded.tier, team_a=excluded.team_a,
+                    team_a_key=excluded.team_a_key, team_b=excluded.team_b, team_b_key=excluded.team_b_key,
+                    format=excluded.format, scheduled_at=excluded.scheduled_at, fetched_at=excluded.fetched_at",
+            );
+            q.build().execute(&mut *tx).await?;
+        }
+        let inserted =
+            Self::count(&mut tx, "SELECT count(*) FROM fs_upcoming_matches").await? - before;
         self.bump(&mut tx).await?;
         tx.commit().await?;
         Ok(Upsert {
@@ -698,6 +753,10 @@ impl SqliteFeatureStore {
             ),
             ("fs_observations", "SELECT count(*) FROM fs_observations"),
             ("fs_hltv_targets", "SELECT count(*) FROM fs_hltv_targets"),
+            (
+                "fs_upcoming_matches",
+                "SELECT count(*) FROM fs_upcoming_matches",
+            ),
             ("vrs_snapshots", "SELECT count(*) FROM vrs_snapshots"),
         ] {
             let n: i64 = sqlx::query_scalar(sql).fetch_one(&self.db).await?;
@@ -876,7 +935,8 @@ impl SqliteFeatureStore {
         let start = request.cutoff + HARD_LOCK_LEAD.num_microseconds().unwrap_or(0);
         let rows = sqlx::query(
             "SELECT hltv_match_id, finished_at, team_a_key, team_b_key, lan, details FROM fs_hltv_pages
-             WHERE finished_at < ?1 AND (match_id = ?2 OR (match_id IS NULL AND started_at IS NOT NULL
+             WHERE finished_at < ?1 AND (hltv_match_id = ?2 OR match_id = ?2
+               OR (match_id IS NULL AND started_at IS NOT NULL
                AND abs(started_at - ?3) <= ?4
                AND ((team_a_key = ?5 AND team_b_key = ?6) OR (team_a_key = ?6 AND team_b_key = ?5))))
              ORDER BY finished_at, hltv_match_id",
@@ -1112,5 +1172,52 @@ impl FeatureStore for SqliteFeatureStore {
         }
         rows.pages = self.pages(request, &history).await?;
         Ok(rows)
+    }
+
+    async fn record_market(
+        &self,
+        request: &FeatureRequest,
+        quote: &Observation<f64>,
+        source: &str,
+    ) -> Result<bool, StoreError> {
+        self.record_observations(
+            &[NewObservation {
+                kind: ObservationKind::Market,
+                match_id: request.match_id,
+                teams: request.teams.clone(),
+                format: request.format,
+                observed_at: quote.observed_at,
+                value: json!(quote.value),
+                source: source.to_owned(),
+            }],
+            quote.observed_at,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// The tier of the PandaScore Match of the same pair (either order)
+    /// whose Scheduled Start is nearest `start`, within 6 h: an upcoming one,
+    /// or a finished one (replays).
+    async fn event_tier(
+        &self,
+        teams: &[String; 2],
+        start: Timestamp,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT tier FROM (
+                 SELECT tier, scheduled_at AS t, team_a_key AS a, team_b_key AS b FROM fs_upcoming_matches
+                 UNION ALL
+                 SELECT tier, coalesce(scheduled_at, begin_at) AS t, team_a_key, team_b_key FROM fs_matches)
+             WHERE tier IS NOT NULL AND t IS NOT NULL AND abs(t - ?3) <= ?4
+               AND ((a = ?1 AND b = ?2) OR (a = ?2 AND b = ?1))
+             ORDER BY abs(t - ?3) LIMIT 1",
+        )
+        .bind(&teams[0])
+        .bind(&teams[1])
+        .bind(start)
+        .bind(LINK_WINDOW)
+        .fetch_optional(&self.db)
+        .await?)
     }
 }

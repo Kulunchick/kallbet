@@ -1,7 +1,9 @@
 //! From parsed sources to stored rows, as the research builds them
 //! (`kbml/hltv_data.py::build`, `kbml/table.py`).
 use super::hltv_pages::lineup_ids;
-use super::store::{FinishedMatch, Side, StoredPage, StoredRecord, WeekEntry, micros};
+use super::store::{
+    FinishedMatch, Side, StoredPage, StoredRecord, UpcomingMatch, WeekEntry, micros,
+};
 use crate::adapters::backtest::match_cutoff;
 use crate::adapters::hltv_research::archive::{HltvMatchRecord, Side as MapSide};
 use crate::forecaster_features::store::{PlayedMap, RankingEntry, Timestamp};
@@ -80,6 +82,42 @@ pub fn finished_match(row: &Value) -> Option<FinishedMatch> {
         a_won: winner == ia,
         scores,
         finished_at: finished.map(micros),
+    })
+}
+
+/// A PandaScore Match object of the upcoming list (`/csgo/matches/upcoming`)
+/// with both opponents known and a Scheduled Start (else its start).
+pub fn upcoming_match(row: &Value) -> Option<UpcomingMatch> {
+    let teams: Vec<(i64, &str)> = row["opponents"]
+        .as_array()?
+        .iter()
+        .filter_map(|o| {
+            Some((
+                o["opponent"]["id"].as_i64()?,
+                o["opponent"]["name"].as_str()?,
+            ))
+        })
+        .collect();
+    let [(ia, na), (ib, nb)] = teams[..] else {
+        return None;
+    };
+    let start = instant(&row["scheduled_at"]).or_else(|| instant(&row["begin_at"]))?;
+    Some(UpcomingMatch {
+        match_id: row["id"].as_i64()?,
+        tournament_id: row["tournament_id"].as_i64(),
+        serie_id: row["serie_id"].as_i64(),
+        tier: row["tournament"]["tier"]
+            .as_str()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty()),
+        teams: [Side::named(Some(ia), na), Side::named(Some(ib), nb)],
+        format: match row["number_of_games"].as_i64() {
+            Some(1) => Some(Format::Bo1),
+            Some(3) => Some(Format::Bo3),
+            Some(5) => Some(Format::Bo5),
+            _ => None,
+        },
+        scheduled_at: micros(start),
     })
 }
 
