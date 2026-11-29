@@ -3,7 +3,7 @@
 each .rar/.dem deleted right after its parse. Stop rule: the first stop.json / STOPPED / 403 / 429 / challenge in ANY worker
 stops all workers (no retry, no evasion). Other failures are retried once, then logged. Resumable (log of finished demos).
 Download cap: --cap-bytes (completed + in-flight estimate)."""
-import argparse, csv, json, os, re, shutil, subprocess, threading, time
+import argparse, csv, hashlib, json, os, re, shutil, subprocess, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BSDTAR = "C:/Windows/System32/tar.exe"  # overridden by --bsdtar
@@ -26,6 +26,8 @@ def main():
     ap.add_argument("--claim-file", help="TSV with a demo_id column: this runner works ONLY these demos (the other runner excludes them)")
     ap.add_argument("--exclude-file", help="TSV with a demo_id column: demos owned by the other runner, never touched here")
     ap.add_argument("--done-log", action="append", default=[], help="extra run log(s) whose ok demos count as done (e.g. the pulled server log)")
+    ap.add_argument("--keep-rars", help="directory: move each parsed .rar here (<demo_id>.rar + manifest.tsv) instead of deleting it")
+    ap.add_argument("--keep-min-free-gb", type=float, default=60, help="below this free space on the --keep-rars drive rars are deleted again")
     ap.add_argument("--reverse", action="store_true", help="oldest first")
     ap.add_argument("--min-free-gb", type=float, default=0, help="stop by itself when free space on --tmp drops below this")
     ap.add_argument("--nice", action="store_true", help="prefix child processes with nice -n 19 / ionice -c3 (Linux)")
@@ -155,8 +157,30 @@ def main():
                                 nrounds += int(z.stdout.split()[1])
                         ps_s = time.time() - t2
                 shutil.rmtree(ex, ignore_errors=True)
+                kept = False
+                if status == "ok" and a.keep_rars and os.path.exists(rar):
+                    os.makedirs(a.keep_rars, exist_ok=True)
+                    if shutil.disk_usage(a.keep_rars).free / 1e9 >= a.keep_min_free_gb:
+                        h = hashlib.sha256()
+                        with open(rar, "rb") as fh:
+                            for chunk in iter(lambda: fh.read(1 << 22), b""):
+                                h.update(chunk)
+                        dst = os.path.join(a.keep_rars, f"{did}.rar")
+                        shutil.move(rar, dst)
+                        with lock:
+                            mp_ = os.path.join(a.keep_rars, "manifest.tsv")
+                            new_m = not os.path.exists(mp_)
+                            with open(mp_, "a", encoding="utf8", newline="") as mf:
+                                if new_m:
+                                    mf.write(chr(9).join(["demo_id", "match_id", "bytes", "sha256"]) + chr(10))
+                                mf.write(chr(9).join([str(did), str(r["panda_id"]), str(rar_bytes), h.hexdigest()]) + chr(10))
+                        kept = True
+                    else:
+                        print("LOW DISK on keep drive: rars are deleted again from here", flush=True)
+                        a.keep_rars = None
                 try:
-                    os.remove(rar)
+                    if not kept:
+                        os.remove(rar)
                 except OSError:
                     pass
                 if status == "ok":
