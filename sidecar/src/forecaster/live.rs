@@ -79,6 +79,16 @@ impl Fallback {
         }
     }
 
+    /// The reason's short key, as the monitoring log records it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingInputs(_) => "missing_inputs",
+            Self::NoModelFile(_) => "no_model_file",
+            Self::FeatureOrder(_) => "feature_order",
+            Self::InvalidModel(_) => "invalid_model",
+        }
+    }
+
     /// The reason in the three interface languages (en, ru, uk).
     fn localized(&self) -> [&'static str; 3] {
         match self {

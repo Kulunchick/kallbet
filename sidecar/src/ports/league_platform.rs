@@ -48,6 +48,15 @@ pub struct Standing {
     pub unpublished: usize,
 }
 
+/// A Match's result as a League Member sees it (ticket #75): what scores the
+/// forecast log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchOutcome {
+    pub match_id: i64,
+    /// The winning team; `None` for a Void (cancelled, or finished with no winner).
+    pub winner: Option<i64>,
+}
+
 #[async_trait::async_trait]
 pub trait LeaguePlatform: Send + Sync {
     async fn login(&self, bot: &BotProfile) -> Result<String>;
@@ -74,5 +83,16 @@ pub trait LeaguePlatform: Send + Sync {
     async fn standing(&self, token: &str, league: i64) -> Result<Option<Standing>> {
         let _ = (token, league);
         Ok(None)
+    }
+    /// The League's Matches that have a result (finished or cancelled).
+    async fn results(&self, token: &str, league: i64) -> Result<Vec<MatchOutcome>> {
+        let _ = (token, league);
+        Ok(vec![])
+    }
+    /// Hands the monitoring report to the platform's operator page
+    /// (`PUT /api/ops/monitoring`, authorised by the Bot secret).
+    async fn publish_monitoring(&self, report: &serde_json::Value) -> Result<()> {
+        let _ = report;
+        Ok(())
     }
 }

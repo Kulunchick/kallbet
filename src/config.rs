@@ -47,6 +47,9 @@ pub struct Config {
     /// start times may be for their records to count as the same Match,
     /// default 6.
     pub match_window_hours: i64,
+    /// `KALLBET_OPERATOR_USER_IDS`: comma-separated ids of the Users who may
+    /// open the operator pages (`/admin/...`, ticket #75). Empty: nobody.
+    pub operator_user_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -109,7 +112,20 @@ impl Config {
         let breaker_open_minutes = positive("KALLBET_BREAKER_OPEN_MINUTES", 15)?;
         let match_window_hours = positive("KALLBET_MATCH_WINDOW_HOURS", 6)?;
 
+        let operator_user_ids = match get("KALLBET_OPERATOR_USER_IDS") {
+            None => Vec::new(),
+            Some(v) => v
+                .split(',')
+                .map(|id| id.trim().parse::<i64>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ConfigError {
+                    key: "KALLBET_OPERATOR_USER_IDS",
+                    problem: format!("expected comma-separated User ids, got `{v}`"),
+                })?,
+        };
+
         Ok(Config {
+            operator_user_ids,
             breaker_failures,
             breaker_open_minutes,
             match_window_hours,
@@ -146,6 +162,7 @@ impl Config {
             breaker_failures: 3,
             breaker_open_minutes: 15,
             match_window_hours: 6,
+            operator_user_ids: Vec::new(),
         }
     }
 }
@@ -186,6 +203,7 @@ impl fmt::Debug for Config {
             .field("breaker_failures", &self.breaker_failures)
             .field("breaker_open_minutes", &self.breaker_open_minutes)
             .field("match_window_hours", &self.match_window_hours)
+            .field("operator_user_ids", &self.operator_user_ids)
             .finish()
     }
 }

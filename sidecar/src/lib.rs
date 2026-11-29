@@ -53,6 +53,7 @@ pub use audit::*;
 mod scheduler;
 pub use scheduler::*;
 pub mod forecaster;
+pub mod monitoring;
 pub mod forecaster_features;
 pub mod promotion;
 mod registry;
