@@ -33,6 +33,8 @@ impl Sidecar {
         }
         let catch_ups: std::collections::HashMap<_, _> =
             config.catch_up.clone().into_iter().collect();
+        let pickem_forecasts: std::collections::HashMap<_, _> =
+            config.pickem_forecast.clone().into_iter().collect();
         let audit = Audit::open(&config.audit_file).await?;
         let signal = Arc::new(
             adapters::vrs_files::WatchedStandings::load(&config.vrs_files, &audit, clock.clone())
@@ -63,6 +65,7 @@ impl Sidecar {
         sidecar.promotions = promotions;
         sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;
+        sidecar.pickem_forecasts = pickem_forecasts;
         Ok(sidecar)
     }
 }

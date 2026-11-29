@@ -14,18 +14,21 @@ pub struct SubmittedPickem {
     pub submitted_at: Instant,
     pub input_hash: String,
     pub payload: Value,
+    /// The Rationale of a forecaster Pick'em (#74); `None` for the default one.
+    pub rationale: Option<Value>,
 }
 
 pub async fn submitted_pickems(audit: &Audit) -> Result<Vec<SubmittedPickem>> {
-    let rows: Vec<(String, i64, i64, Instant, String, String)> = sqlx::query_as(
-        "SELECT bot, league, stage, submitted_at, input_hash, payload
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, i64, i64, Instant, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT bot, league, stage, submitted_at, input_hash, payload, rationale
          FROM submitted_pickems
          ORDER BY id",
     )
     .fetch_all(&audit.db)
     .await?;
     rows.into_iter()
-        .map(|(bot, league, stage, submitted_at, input_hash, payload)| {
+        .map(|(bot, league, stage, submitted_at, input_hash, payload, rationale)| {
             Ok(SubmittedPickem {
                 bot,
                 league,
@@ -33,6 +36,7 @@ pub async fn submitted_pickems(audit: &Audit) -> Result<Vec<SubmittedPickem>> {
                 submitted_at,
                 input_hash,
                 payload: serde_json::from_str(&payload)?,
+                rationale: rationale.map(|r| serde_json::from_str(&r)).transpose()?,
             })
         })
         .collect()
@@ -198,6 +202,50 @@ impl Inputs {
     }
 }
 
+/// The forecaster's matrix of a Swiss Stage (`None` when the view is not a
+/// 16-team Swiss Stage), at the Stage cutoff, with the anchor's probability
+/// for a pairing it cannot predict.
+async fn forecast_matrix(
+    fc: super::PickemForecast<'_>,
+    sp: &StagePickem,
+    ratings: &[AsOf<PairwiseProbability>],
+    stage_cutoff: Instant,
+) -> Result<Option<super::StageMatrix>> {
+    let Some(formats) = super::stage_formats(&sp.stage, ratings, stage_cutoff)? else {
+        return Ok(None);
+    };
+    let anchor = super::forecast::anchor_lookup(ratings, stage_cutoff)?;
+    let lookup = |a: i64, b: i64| anchor.get(&(a, b)).copied().unwrap_or(0.5);
+    let started = std::time::Instant::now();
+    let matrix = super::build_matrix(
+        fc.forecaster,
+        fc.store,
+        &sp.teams,
+        &formats,
+        &lookup,
+        stage_cutoff,
+    )
+    .await;
+    tracing::info!(
+        stage = sp.ordinal,
+        cells = matrix.cells.len(),
+        anchor_pairs = matrix.anchored.len(),
+        ms = started.elapsed().as_millis() as u64,
+        "forecaster Pick'em matrix"
+    );
+    Ok(Some(matrix))
+}
+
+/// Runs CPU-bound work (the 200k-run simulation) off the async workers when
+/// the runtime has several (`block_in_place` is refused on a current-thread
+/// runtime, where it simply runs).
+fn cpu_bound<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 /// Who runs the Pick'em step, where and when.
 #[derive(Clone, Copy)]
 struct Step<'a> {
@@ -207,6 +255,8 @@ struct Step<'a> {
     league: i64,
     now: Instant,
     audit: &'a Audit,
+    /// The bot's forecaster, when it opted into the forecaster Pick'em (#74).
+    forecast: Option<super::PickemForecast<'a>>,
 }
 
 pub struct PickemRunner {
@@ -372,6 +422,7 @@ impl PickemRunner {
             league,
             now,
             audit,
+            forecast,
         } = step;
         if !sp.can_edit || sp.locked || sp.locks_at.is_some_and(|l| now >= l) {
             return Ok(());
@@ -413,9 +464,21 @@ impl PickemRunner {
             .locks_at
             .unwrap_or_else(|| now + Duration::nanoseconds(1));
         let ratings = self.gather_ratings(&sp, now, stage_cutoff).await?;
+        let matrix = match forecast {
+            Some(fc) if kind == "swiss" => {
+                forecast_matrix(fc, &sp, &ratings, stage_cutoff).await?
+            }
+            _ => None,
+        };
 
-            let inputs = Inputs {
-            ratings: compute_input_hash(&sp.stage, &ratings, stage_cutoff)?,
+        let mut ratings_hash = compute_input_hash(&sp.stage, &ratings, stage_cutoff)?;
+        if let Some(m) = &matrix {
+            // A changed forecast is a changed input.
+            let both = format!("{ratings_hash}+{}", super::forecast::matrix_digest(m));
+            ratings_hash = crate::digest(both.as_bytes());
+        }
+        let inputs = Inputs {
+            ratings: ratings_hash,
             rosters: self.roster_hash(&sp, now).await?,
         };
         if previous.is_some_and(|before| !inputs.changed_since(&before)) {
@@ -424,8 +487,38 @@ impl PickemRunner {
         let input_hash = inputs.encode();
 
         let stage_as_of = AsOf::new(sp.stage, now, stage_cutoff)?;
-        let Some(payload) = self.solver.solve(&stage_as_of, &ratings, stage_cutoff)? else {
-            return Ok(());
+        let (payload, rationale) = match (&matrix, forecast) {
+            (Some(m), Some(fc)) => {
+                let solved = if m.forecasted() {
+                    let series = m
+                        .cells
+                        .iter()
+                        .map(|c| AsOf::new(*c, now, stage_cutoff))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let plan = fc.config.plan();
+                    cpu_bound(|| {
+                        self.solver
+                            .solve_forecast(&stage_as_of, &ratings, &series, plan, stage_cutoff)
+                    })?
+                } else {
+                    // No forecast at all: the default profile's Pick'em.
+                    self.solver
+                        .solve(&stage_as_of, &ratings, stage_cutoff)?
+                        .map(|payload| SolvedPickem {
+                            payload,
+                            forecast: None,
+                        })
+                };
+                let Some(solved) = solved else { return Ok(()) };
+                let why = super::forecast::rationale(fc.forecaster, m, solved.forecast.as_ref());
+                (solved.payload, Some(why))
+            }
+            _ => {
+                let Some(payload) = self.solver.solve(&stage_as_of, &ratings, stage_cutoff)? else {
+                    return Ok(());
+                };
+                (payload, None)
+            }
         };
 
         if platform
@@ -433,8 +526,8 @@ impl PickemRunner {
             .await?
         {
             sqlx::query(
-                "INSERT INTO submitted_pickems(bot, league, stage, submitted_at, input_hash, payload)
-                 VALUES(?, ?, ?, ?, ?, ?)",
+                "INSERT INTO submitted_pickems(bot, league, stage, submitted_at, input_hash, payload, rationale)
+                 VALUES(?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&bot.bot_key)
             .bind(league)
@@ -442,6 +535,7 @@ impl PickemRunner {
             .bind(now)
             .bind(&input_hash)
             .bind(serde_json::to_string(&payload)?)
+            .bind(rationale.as_ref().map(Value::to_string))
             .execute(&audit.db)
             .await?;
         }
@@ -459,6 +553,7 @@ impl PickemStep for PickemRunner {
         league: i64,
         now: Instant,
         audit: &Audit,
+        forecast: Option<super::PickemForecast<'_>>,
     ) -> Result<Vec<StageFailure>> {
         let mut failures = Vec::new();
         for sp in platform.pickem_stages(token, league).await? {
@@ -470,6 +565,7 @@ impl PickemStep for PickemRunner {
                 league,
                 now,
                 audit,
+                forecast,
             };
             match self.stage(step, sp).await {
                 Ok(()) => {}

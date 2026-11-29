@@ -37,6 +37,9 @@ pub struct Sidecar {
     /// Bots on the `Forecaster` policy (ticket #72), by bot key.
     pub(crate) forecasters:
         std::collections::HashMap<String, crate::forecaster::live::LiveForecaster>,
+    /// Bots that opted into the forecaster Pick'em (ticket #74), by bot key.
+    pub(crate) pickem_forecasts:
+        std::collections::HashMap<String, crate::adapters::pickem::PickemForecastConfig>,
     /// The forecaster's feature store. Until the SQLite adapter (#69) is wired
     /// it has no rows, and a `Forecaster` bot's Matches fall back to the anchor.
     pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
@@ -68,6 +71,7 @@ impl Sidecar {
             promotions: Default::default(),
             catch_ups: Default::default(),
             forecasters: Default::default(),
+            pickem_forecasts: Default::default(),
             feature_store: Arc::new(crate::forecaster::live::NoFeatureStore),
             audit,
             ports,
@@ -75,6 +79,14 @@ impl Sidecar {
             dead_invites: Default::default(),
             tokens: Default::default(),
         }
+    }
+    /// A bot's forecaster for the Pick'em step, when it opted in (#74).
+    fn pickem_forecast(&self, bot: &BotProfile) -> Option<crate::adapters::pickem::PickemForecast<'_>> {
+        Some(crate::adapters::pickem::PickemForecast {
+            forecaster: self.forecasters.get(&bot.bot_key)?,
+            store: self.feature_store.as_ref(),
+            config: *self.pickem_forecasts.get(&bot.bot_key)?,
+        })
     }
     pub fn on_failure(mut self, on_failure: OnFailure) -> Self {
         self.on_failure = on_failure;
@@ -195,10 +207,11 @@ impl Sidecar {
                 league: Some(league),
                 ..At::default()
             };
+            let forecast = self.pickem_forecast(bot);
             let pickem = self
                 .ports
                 .pickem
-                .tick(platform, token, bot, league, now, &self.audit)
+                .tick(platform, token, bot, league, now, &self.audit, forecast)
                 .await;
             match pickem {
                 Ok(failures) => {

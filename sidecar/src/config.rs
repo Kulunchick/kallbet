@@ -49,6 +49,13 @@ pub struct Config {
     /// here never runs it.
     #[serde(default)]
     pub catch_up: std::collections::BTreeMap<String, crate::catchup::CatchUpConfig>,
+    /// Opt-in forecaster Pick'em (ticket #74), by `bot_key`: the bot's
+    /// forecaster gives the pairwise probabilities, and the slip follows
+    /// `strategy` (default: the highest chance of at least five correct picks).
+    /// A bot not listed here keeps the default Pick'em.
+    #[serde(default)]
+    pub pickem_forecast:
+        std::collections::BTreeMap<String, crate::adapters::pickem::PickemForecastConfig>,
 }
 /// Invite Links grant League membership: `Debug` shows how many there are, not
 /// what they say.
@@ -107,6 +114,20 @@ impl Config {
             if !matches!(bot.policy, Policy::Promoted { .. } | Policy::Forecaster { .. }) {
                 return Err(format!(
                     "catch_up for {key}: the DP needs a calibrated probability, and only a Forecaster or Promoted policy gives one; it refuses to run on the raw anchor"
+                )
+                .into());
+            }
+        }
+        for (key, cfg) in &config.pickem_forecast {
+            let bot = config
+                .bots
+                .iter()
+                .find(|b| &b.bot_key == key)
+                .ok_or_else(|| format!("pickem_forecast names {key}, which is no bot"))?;
+            cfg.check()?;
+            if !matches!(bot.policy, Policy::Forecaster { .. }) {
+                return Err(format!(
+                    "pickem_forecast for {key}: only a bot on the Forecaster policy has a forecaster"
                 )
                 .into());
             }

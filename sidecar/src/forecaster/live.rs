@@ -80,7 +80,7 @@ impl Fallback {
     }
 
     /// The reason in the three interface languages (en, ru, uk).
-    fn localized(&self) -> [&'static str; 3] {
+    pub fn localized(&self) -> [&'static str; 3] {
         match self {
             Self::MissingInputs(_) => [
                 "missing inputs",
