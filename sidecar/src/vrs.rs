@@ -18,30 +18,10 @@ impl Standings {
         Ok(standings)
     }
     pub fn add(&mut self, doc: &str) -> Result<Instant> {
-        let mut lines = doc.lines();
-        let header = lines
-            .next()
-            .and_then(|s| s.strip_prefix("### Standings as of "))
-            .ok_or("missing Valve header")?;
-        let date = NaiveDate::parse_from_str(header.split('<').next().unwrap(), "%Y_%m_%d")?;
-        let observed = date
-            .and_hms_nano_opt(23, 59, 59, 999999999)
-            .unwrap()
-            .and_utc();
+        let (observed, rows) = snapshot_rows(doc)?;
         let mut points = BTreeMap::new();
-        for row in lines.filter(|s| s.starts_with('|')) {
-            let mut cells = row.trim_matches('|').split('|').map(str::trim);
-            let rank = cells.next().unwrap_or("");
-            if matches!(rank, "Standing" | ":-") {
-                continue;
-            }
-            rank.parse::<usize>()?;
-            let rating = cells.next().ok_or("missing points")?.parse()?;
-            let team = cells.next().ok_or("missing team")?.to_lowercase();
+        for (team, rating) in rows {
             points.entry(team).or_insert(rating);
-        }
-        if points.is_empty() {
-            return Err("empty standings".into());
         }
         self.0.push(Snapshot { observed, points });
         self.0.sort_by_key(|s| s.observed);
@@ -63,9 +43,7 @@ impl Standings {
         ) else {
             return Ok(None);
         };
-        let rd = 75.0 * 10f64.ln() / (400.0 * std::f64::consts::PI);
-        let g = (1.0 + 3.0 * rd.powi(2)).sqrt().recip();
-        let p = (1.0 + 10f64.powf(g * (f64::from(*b) - f64::from(*a)) / 400.0)).recip();
+        let p = map_probability(*a, *b);
         Ok(Some(AsOf::new(
             Signal {
                 map: p,
@@ -75,6 +53,48 @@ impl Standings {
             cutoff,
         )?))
     }
+}
+
+/// One Valve global standings document: when it is known (the end of its
+/// UTC day) and its rows in page order as (lower-case team name, points).
+pub fn snapshot_rows(doc: &str) -> Result<(Instant, Vec<(String, i32)>)> {
+    let mut lines = doc.lines();
+    let header = lines
+        .next()
+        .and_then(|s| s.strip_prefix("### Standings as of "))
+        .ok_or("missing Valve header")?;
+    // 2024 documents date the header `2024-11-25`.
+    let date = NaiveDate::parse_from_str(
+        &header.split('<').next().unwrap().replace('-', "_"),
+        "%Y_%m_%d",
+    )?;
+    let observed = date
+        .and_hms_nano_opt(23, 59, 59, 999999999)
+        .unwrap()
+        .and_utc();
+    let mut rows = Vec::new();
+    for row in lines.filter(|s| s.starts_with('|')) {
+        let mut cells = row.trim_matches('|').split('|').map(str::trim);
+        let rank = cells.next().unwrap_or("");
+        if matches!(rank, "Standing" | ":-") {
+            continue;
+        }
+        rank.parse::<usize>()?;
+        let rating = cells.next().ok_or("missing points")?.parse()?;
+        let team = cells.next().ok_or("missing team")?.to_lowercase();
+        rows.push((team, rating));
+    }
+    if rows.is_empty() {
+        return Err("empty standings".into());
+    }
+    Ok((observed, rows))
+}
+
+/// Valve's fixed-RD (75) Glicko expectation of a map win for points `a` vs `b`.
+pub fn map_probability(a: i32, b: i32) -> f64 {
+    let rd = 75.0 * 10f64.ln() / (400.0 * std::f64::consts::PI);
+    let g = (1.0 + 3.0 * rd.powi(2)).sqrt().recip();
+    (1.0 + 10f64.powf(g * (f64::from(b) - f64::from(a)) / 400.0)).recip()
 }
 
 /// Team A's series-win probability from its map-win probability `p`, maps
