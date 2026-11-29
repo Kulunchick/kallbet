@@ -56,6 +56,12 @@ pub struct Config {
     #[serde(default)]
     pub pickem_forecast:
         std::collections::BTreeMap<String, crate::adapters::pickem::PickemForecastConfig>,
+    /// The forecaster's feature store (#69): the SQLite file the
+    /// `feature-store` collectors and backfill write. Default: `audit_file`
+    /// (where the live VRS snapshots are kept too). Opened only when a bot
+    /// runs the `Forecaster` policy.
+    #[serde(default)]
+    pub feature_store: Option<PathBuf>,
 }
 /// Invite Links grant League membership: `Debug` shows how many there are, not
 /// what they say.
@@ -77,6 +83,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("platform_url", &self.platform_url)
             .field("audit_file", &self.audit_file)
+            .field("feature_store", &self.feature_store)
             .field("vrs_files", &self.vrs_files)
             .field("bots", &self.bots)
             .finish_non_exhaustive()

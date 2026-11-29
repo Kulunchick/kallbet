@@ -14,7 +14,9 @@
 //!   operator runs `kallbet-ai hltv clear-stop`. No retry, no evasion, and
 //!   no odds are read from any page.
 use super::hltv_pages::{linked_match_ids, parse_page, parse_ranking, started_at};
-use super::records::{badges, end_of_day, finished_match, stored_record, week_entries};
+use super::records::{
+    badges, end_of_day, finished_match, stored_record, upcoming_match, week_entries,
+};
 use super::store::{SqliteFeatureStore, StoreError, StoredPage, Upsert};
 use crate::adapters::hltv_research::parse::{is_cloudflare_challenge, parse_match_page};
 use crate::forecaster_features::store::Timestamp;
@@ -83,6 +85,8 @@ async fn save_state(
 pub trait PandaScoreSource: Send + Sync {
     /// Page `page` (from 1) of `/csgo/matches/past?sort=-end_at`.
     async fn past_matches(&self, page: u32) -> Result<Vec<Value>, CollectError>;
+    /// Page `page` (from 1) of `/csgo/matches/upcoming?sort=begin_at`.
+    async fn upcoming_matches(&self, page: u32) -> Result<Vec<Value>, CollectError>;
 }
 
 /// The PandaScore REST API. The token is only sent, never logged.
@@ -106,13 +110,12 @@ impl PandaScoreHttp {
         }
     }
 }
-#[async_trait::async_trait]
-impl PandaScoreSource for PandaScoreHttp {
-    async fn past_matches(&self, page: u32) -> Result<Vec<Value>, CollectError> {
+impl PandaScoreHttp {
+    async fn page(&self, list: &str, sort: &str, page: u32) -> Result<Vec<Value>, CollectError> {
         let response = self
             .client
             .get(format!(
-                "{}/csgo/matches/past?sort=-end_at&page={page}&per_page={}",
+                "{}/csgo/matches/{list}?sort={sort}&page={page}&per_page={}",
                 self.base, self.per_page
             ))
             .bearer_auth(&self.token)
@@ -127,6 +130,15 @@ impl PandaScoreSource for PandaScoreHttp {
             .json()
             .await
             .map_err(|e| CollectError::PandaScore(e.without_url().to_string()))
+    }
+}
+#[async_trait::async_trait]
+impl PandaScoreSource for PandaScoreHttp {
+    async fn past_matches(&self, page: u32) -> Result<Vec<Value>, CollectError> {
+        self.page("past", "-end_at", page).await
+    }
+    async fn upcoming_matches(&self, page: u32) -> Result<Vec<Value>, CollectError> {
+        self.page("upcoming", "begin_at", page).await
     }
 }
 
@@ -209,6 +221,41 @@ pub async fn collect_finished(
         new = report.matches.inserted,
         "PandaScore finished Matches collected"
     );
+    Ok(report)
+}
+
+pub const PANDASCORE_UPCOMING: &str = "pandascore-upcoming";
+
+/// PandaScore's upcoming Matches (the next `max_pages` pages), for the Event
+/// tier of live Matches; at most once per `settings.interval`.
+pub async fn collect_upcoming(
+    store: &SqliteFeatureStore,
+    source: &dyn PandaScoreSource,
+    now: Timestamp,
+    settings: &FinishedSettings,
+) -> Result<FinishedReport, CollectError> {
+    let mut state = state(store, PANDASCORE_UPCOMING).await?;
+    let mut report = FinishedReport::default();
+    if state
+        .last_run_at
+        .is_some_and(|last| now - last < settings.interval)
+    {
+        report.skipped_not_due = true;
+        return Ok(report);
+    }
+    for page in 1..=settings.max_pages.min(5) {
+        let rows = source.upcoming_matches(page).await?;
+        report.pages += 1;
+        if rows.is_empty() {
+            break;
+        }
+        let parsed: Vec<_> = rows.iter().filter_map(upcoming_match).collect();
+        report
+            .matches
+            .add_all(store.upsert_upcoming(&parsed, now).await?);
+    }
+    state.last_run_at = Some(now);
+    save_state(store, PANDASCORE_UPCOMING, &state).await?;
     Ok(report)
 }
 

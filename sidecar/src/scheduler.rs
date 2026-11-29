@@ -40,8 +40,8 @@ pub struct Sidecar {
     /// Bots that opted into the forecaster Pick'em (ticket #74), by bot key.
     pub(crate) pickem_forecasts:
         std::collections::HashMap<String, crate::adapters::pickem::PickemForecastConfig>,
-    /// The forecaster's feature store. Until the SQLite adapter (#69) is wired
-    /// it has no rows, and a `Forecaster` bot's Matches fall back to the anchor.
+    /// The forecaster's feature store: `SqliteFeatureStore` (#69) when a bot
+    /// runs the `Forecaster` policy (`Config::feature_store`), else none.
     pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
     pub audit: Audit,
     pub ports: Ports,
