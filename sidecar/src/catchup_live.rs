@@ -1,11 +1,16 @@
 //! The DP catch-up policy on a live bot (ticket #73). It wraps the promoted
-//! signal's Prediction: when the DP says the underdog gives a strictly better
-//! chance of finishing first, the pick flips and the Rationale says so in
-//! the three languages. It reads only the published standing and the League's
-//! remaining Matches; other Members' picks are hidden before the start.
+//! signal's or the forecaster's (#72) Prediction and reads every Match's
+//! probability through the [`ProbabilityInput`] port: when the DP says the
+//! underdog gives a strictly better chance of finishing first, the pick flips
+//! and the Rationale says so in the three languages. It reads only the
+//! published standing and the League's remaining Matches; other Members'
+//! picks are hidden before the start.
 
 use crate::adapters::lab::MatchView;
-use crate::catchup::{Calibration, CatchUpConfig, Input, MatchTypes, Situation, Verdict};
+use crate::catchup::{
+    Calibration, CatchUpConfig, Input, MatchTypes, ProbabilityInput, Situation, Verdict,
+};
+use crate::forecaster::live::input;
 use crate::promotion::{Live, Promotion};
 use crate::*;
 use serde_json::json;
@@ -15,7 +20,8 @@ pub(crate) struct Run<'a> {
     pub cfg: &'a CatchUpConfig,
     pub token: &'a str,
     pub league: i64,
-    pub promotion: &'a Promotion,
+    /// The later Matches' probabilities: the same criterion as this Match's.
+    pub probability: &'a dyn ProbabilityInput,
     pub view: &'a MatchView,
     pub live: &'a Live,
     pub listed: &'a [(Match, bool)],
@@ -23,16 +29,25 @@ pub(crate) struct Run<'a> {
     pub now: Instant,
 }
 
-fn input(live: &Live, anchor: Option<f64>) -> Option<Input> {
-    Some(Input {
-        p: live.probability?,
-        anchor,
-        calibration: if live.available {
-            Calibration::Calibrated
-        } else {
-            Calibration::RawAnchor
-        },
-    })
+/// The promoted signal's live probability as the DP's input.
+pub(crate) struct PromotedInput<'a> {
+    pub promotion: &'a Promotion,
+    pub ports: &'a Ports,
+}
+
+#[async_trait::async_trait]
+impl ProbabilityInput for PromotedInput<'_> {
+    async fn input(&self, game: &Match, now: Instant) -> Result<Option<Input>> {
+        let (now, market) = self
+            .ports
+            .odds
+            .live_quote(game, now, Tier::Draft, self.ports.clock.as_ref())
+            .await?;
+        let signal = self.ports.signal.signal(game, now).await?;
+        let view = MatchView::live(game.clone(), now, signal, market);
+        let live = self.promotion.live(&view)?;
+        Ok(input(&live, view.anchor()?))
+    }
 }
 
 impl Sidecar {
@@ -89,7 +104,7 @@ impl Sidecar {
             if game.id == run.view.game.id {
                 continue;
             }
-            match self.input_of(run, game).await {
+            match run.probability.input(game, run.now).await {
                 Ok(Some(input))
                     if input.calibration == Calibration::Calibrated
                         || run.cfg.allow_raw_anchor =>
@@ -104,18 +119,6 @@ impl Sidecar {
         }
         let known = qs.len() + none.len();
         MatchTypes::from_schedule(&qs, &none, r.saturating_sub(known))
-    }
-
-    async fn input_of(&self, run: &Run<'_>, game: &Match) -> Result<Option<Input>> {
-        let (now, market) = self
-            .ports
-            .odds
-            .live_quote(game, run.now, Tier::Draft, self.ports.clock.as_ref())
-            .await?;
-        let signal = self.ports.signal.signal(game, now).await?;
-        let view = MatchView::live(game.clone(), now, signal, market);
-        let live = run.promotion.live(&view)?;
-        Ok(input(&live, view.anchor()?))
     }
 }
 

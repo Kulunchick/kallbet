@@ -34,6 +34,12 @@ pub struct Sidecar {
     pub(crate) promotions: std::collections::HashMap<String, crate::promotion::Promotion>,
     /// Bots that opted into the DP catch-up policy (ticket #73), by bot key.
     pub(crate) catch_ups: std::collections::HashMap<String, crate::catchup::CatchUpConfig>,
+    /// Bots on the `Forecaster` policy (ticket #72), by bot key.
+    pub(crate) forecasters:
+        std::collections::HashMap<String, crate::forecaster::live::LiveForecaster>,
+    /// The forecaster's feature store. Until the SQLite adapter (#69) is wired
+    /// it has no rows, and a `Forecaster` bot's Matches fall back to the anchor.
+    pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
     pub audit: Audit,
     pub ports: Ports,
     pub on_failure: OnFailure,
@@ -61,6 +67,8 @@ impl Sidecar {
             bots,
             promotions: Default::default(),
             catch_ups: Default::default(),
+            forecasters: Default::default(),
+            feature_store: Arc::new(crate::forecaster::live::NoFeatureStore),
             audit,
             ports,
             on_failure: OnFailure::Isolate,
@@ -285,34 +293,53 @@ impl Sidecar {
             .map(|c| c.at(now).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         facts.sort_by_cached_key(serde_json::Value::to_string);
-        // A promoted Signal Lab criterion (ticket #47): computed from the same
-        // ports the lab replays, and recorded in the dossier the audit keeps.
-        let promoted = match self.promotions.get(&bot.bot_key) {
-            Some(promotion) => {
-                let view = adapters::lab::MatchView::live(
-                    game.clone(),
-                    now,
-                    signal.clone(),
-                    market.clone(),
-                );
-                let live = promotion.live(&view)?;
-                let live_data = match (&live.available, &live.reason) {
-                    (true, _) => "available".to_string(),
-                    (false, Some(why)) => format!("unavailable ({why}): the anchor decided"),
-                    (false, None) => "unavailable: the anchor decided".to_string(),
-                };
-                if !live.available {
-                    tracing::warn!(bot = %bot.bot_key, match_id = game.id, criterion = %promotion.label,
-                        live_data = %live_data, "no live data for the promoted criterion; deciding from the anchor");
-                }
-                facts.push(serde_json::json!({"promotion": {
-                    "criterion": promotion.identity,
-                    "live_data": live_data,
-                }}));
-                Some((promotion, view, live))
-            }
-            None => None,
+        // A promoted Signal Lab criterion (ticket #47), computed from the same
+        // ports the lab replays, or the calibrated forecaster (#72): recorded
+        // in the dossier the audit keeps.
+        let view =
+            || adapters::lab::MatchView::live(game.clone(), now, signal.clone(), market.clone());
+        let criterion = if let Some(promotion) = self.promotions.get(&bot.bot_key) {
+            let view = view();
+            let live = promotion.live(&view)?;
+            Some(Criterion::Promotion(promotion, view, live))
+        } else if let Some(forecaster) = self.forecasters.get(&bot.bot_key) {
+            let view = view();
+            let outcome = forecaster.live(self.feature_store.as_ref(), &view).await?;
+            Some(Criterion::Forecaster(forecaster, view, outcome))
+        } else {
+            None
         };
+        if let Some(criterion) = &criterion {
+            let live = criterion.live();
+            let live_data = match (&live.available, &live.reason) {
+                (true, _) => "available".to_string(),
+                (false, Some(why)) => format!("unavailable ({why}): the anchor decided"),
+                (false, None) => "unavailable: the anchor decided".to_string(),
+            };
+            let fact = match criterion {
+                Criterion::Promotion(promotion, ..) => {
+                    if !live.available {
+                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, criterion = %promotion.label,
+                            live_data = %live_data, "no live data for the promoted criterion; deciding from the anchor");
+                    }
+                    serde_json::json!({"promotion": {
+                        "criterion": promotion.identity,
+                        "live_data": live_data,
+                    }})
+                }
+                Criterion::Forecaster(forecaster, ..) => {
+                    if !live.available {
+                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, model = %forecaster.identity,
+                            live_data = %live_data, "no forecast; deciding from the anchor");
+                    }
+                    serde_json::json!({"forecaster": {
+                        "model": forecaster.identity,
+                        "live_data": live_data,
+                    }})
+                }
+            };
+            facts.push(fact);
+        }
         let dossier = Dossier {
             game,
             signal: signal.as_ref().map(|s| s.at(now).cloned()).transpose()?,
@@ -327,21 +354,43 @@ impl Sidecar {
         let prediction = match state {
             Decision::Complete => return Ok(0),
             Decision::Submit(pick) => pick,
-            Decision::Pending if promoted.is_some() => {
-                let Some((promotion, view, live)) = &promoted else {
+            Decision::Pending if criterion.is_some() => {
+                let Some(criterion) = &criterion else {
                     unreachable!()
                 };
-                let pick = promotion.prediction(view, live, tier)?;
+                let pick = criterion.prediction(tier)?;
                 let pick = match (pick, self.catch_ups.get(&bot.bot_key)) {
                     (Some(pick), Some(cfg)) => {
+                        // The later Matches' probabilities come from the same criterion.
+                        let promoted;
+                        let forecasted;
+                        let probability: &dyn crate::catchup::ProbabilityInput = match criterion {
+                            Criterion::Promotion(promotion, ..) => {
+                                promoted = crate::catchup_live::PromotedInput {
+                                    promotion,
+                                    ports: &self.ports,
+                                };
+                                &promoted
+                            }
+                            Criterion::Forecaster(forecaster, ..) => {
+                                forecasted = crate::forecaster::live::ForecasterInput {
+                                    forecaster,
+                                    store: self.feature_store.as_ref(),
+                                    odds: self.ports.odds.as_ref(),
+                                    signal: self.ports.signal.as_ref(),
+                                    clock: self.ports.clock.as_ref(),
+                                };
+                                &forecasted
+                            }
+                        };
                         let run = crate::catchup_live::Run {
                             bot,
                             cfg,
                             token,
                             league,
-                            promotion,
-                            view,
-                            live,
+                            probability,
+                            view: criterion.view(),
+                            live: criterion.live(),
                             listed,
                             tier,
                             now,
@@ -418,6 +467,40 @@ impl Sidecar {
             .submitted_unadjusted(run_id, now, &error.to_string(), &pick)
             .await?;
         Ok(1)
+    }
+}
+/// What a promoted criterion or the forecaster made of a Match.
+enum Criterion<'a> {
+    Promotion(
+        &'a crate::promotion::Promotion,
+        adapters::lab::MatchView,
+        crate::promotion::Live,
+    ),
+    Forecaster(
+        &'a crate::forecaster::live::LiveForecaster,
+        adapters::lab::MatchView,
+        crate::forecaster::live::Outcome,
+    ),
+}
+impl Criterion<'_> {
+    fn live(&self) -> &crate::promotion::Live {
+        match self {
+            Self::Promotion(_, _, live) => live,
+            Self::Forecaster(_, _, outcome) => &outcome.live,
+        }
+    }
+    fn view(&self) -> &adapters::lab::MatchView {
+        match self {
+            Self::Promotion(_, view, _) | Self::Forecaster(_, view, _) => view,
+        }
+    }
+    fn prediction(&self, tier: Tier) -> Result<Option<Prediction>> {
+        match self {
+            Self::Promotion(promotion, view, live) => promotion.prediction(view, live, tier),
+            Self::Forecaster(forecaster, view, outcome) => {
+                forecaster.prediction(view, outcome, tier)
+            }
+        }
     }
 }
 /// A run whose LLM gave no answer.
