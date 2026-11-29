@@ -1,7 +1,7 @@
 # Do CS2 demo features add to the forecaster? (W5b value test)
 
-Status: **primary declared, not yet evaluated** (this section is committed before `run_eval.py` is run on real outcomes).
-The only run so far was a smoke test with permuted outcomes (`KB_DRY=1`, results meaningless), to catch crashes.
+Status: **evaluated**. The primary was declared in commit `83bc04a` (pushed before any real-outcome run; the only earlier run was a
+smoke test with permuted outcomes, `KB_DRY=1`). Verdict: **drop** (see Results). Raw numbers: `research/ml/demos/results/results.json`.
 
 ## Data inventory (counts seen before the declaration)
 
@@ -68,3 +68,84 @@ Matches included where in the table), minimum 150 training Matches, same bootstr
 
 `research/ml/demos/demofeat.py` (features and model), `research/ml/demos/run_eval.py` (evaluation). Python from the ml-core venv;
 `kbml` imported from the ml-signals worktree. Demo aggregation: `sidecar/scripts/demos/` (branch ml-data2).
+
+## Results (primary as declared; `run_eval.py`, 243 Matches, 10 Events, cutoffs 2026-07-21 .. 2026-11-15)
+
+Eligible Matches 316 (both teams >= 6 prior demo maps); 243 had >= 60 prior eligible Matches to train on.
+
+| Model (same 243 Matches) | log-loss | Brier | accuracy | ECE |
+|---|---:|---:|---:|---:|
+| **primary** (lgbm-ext offset + demo + results features) | 0.6406 | 0.2239 | 64.2% | 3.7 pp |
+| lgbm-ext (baseline) | 0.6210 | 0.2154 | 65.0% | 3.1 pp |
+| logreg-ext | 0.6195 | 0.2127 | 66.7% | 3.7 pp |
+| anchor | 0.6352 | 0.2189 | 65.8% | 5.6 pp |
+
+Gain in log-loss (baseline minus model, positive = the primary is better; 90% Event bootstrap, seed 33):
+
+| vs | gain | 90% interval |
+|---|---:|---|
+| lgbm-ext | **-0.0196** | [-0.0350, -0.0040] |
+| logreg-ext | -0.0211 | [-0.0368, -0.0029] |
+| anchor | -0.0054 | [-0.0330, +0.0248] |
+| recalibration-only control (same model, no features) | -0.0150 | [-0.0299, +0.0003] |
+
+The primary is **worse** than the baseline it was meant to improve; the whole interval is below zero. The control row says the loss is
+caused by the features (adding 12 noisy differences costs 0.015 nats), not by recalibrating the offset.
+
+### Secondary configurations (gain over lgbm-ext, same Matches)
+
+| Configuration | log-loss | gain vs lgbm-ext [90%] |
+|---|---:|---|
+| only_opening | 0.6206 | +0.0003 [-0.0054, +0.0059] |
+| only_pressure_rounds | 0.6244 | -0.0034 [-0.0107, +0.0032] |
+| recalibration_only (control) | 0.6256 | -0.0047 [-0.0079, -0.0010] |
+| only_clutch | 0.6301 | -0.0091 [-0.0123, -0.0059] |
+| only_results_pressure (elimination / decider) | 0.6301 | -0.0091 [-0.0139, -0.0040] |
+| lambda 80 | 0.6301 | -0.0092 [-0.0168, -0.0016] |
+| only_econ | 0.6364 | -0.0155 [-0.0249, -0.0043] |
+| demo_features_only | 0.6369 | -0.0159 [-0.0284, -0.0035] |
+| half-life 30 days | 0.6374 | -0.0164 [-0.0336, -0.0002] |
+| offset logreg-ext | 0.6400 | -0.0191 [-0.0484, +0.0137] |
+| half-life 120 days | 0.6432 | -0.0222 [-0.0370, -0.0062] |
+| lambda 5 | 0.6577 | -0.0368 [-0.0633, -0.0084] |
+
+**Hansen SPA** (12 secondaries against lgbm-ext, Event block bootstrap, 2,000, seed 33): T = 0.097, p = **0.70** (consistent),
+0.52 lower, 0.88 upper; no survivors. The best configuration (opening duels only) beats the benchmark by 0.0003 nats: nothing.
+
+### Separate line L2: results-only pressure over the full history
+
+1,922 Matches, 52 Events (walk-forward, >= 150 training Matches): log-loss 0.6229 against 0.6216 for lgbm-ext, gain **-0.0012
+[-0.0035, +0.0009]**; ECE 0.8 pp for both. Elimination-match and decider-map records add nothing measurable beyond lgbm-ext.
+
+### What the final fit looked like (all 316 eligible Matches, per standardised unit; for reading only)
+
+Largest coefficients: opening duels -0.17, pressure rounds -0.12, anti-eco -0.11, elimination record -0.11, decider record +0.11.
+Signs flip between the signal families and are not stable in any reading (e.g. a team that wins opening duels more is not
+predicted to win more once lgbm-ext is in), the usual picture of fitting noise.
+
+## Verdict
+
+**Drop (for the value test as run).** By the declared rule: the interval of the gain over lgbm-ext is wholly below zero and its upper
+bound (-0.004) is below the 0.005-nat threshold. Plain words: with 243 Matches, ~9 months of demos and teams that have 6+ maps of
+history, round-level demo statistics do not improve a calibrated forecaster that already knows ratings, form, map pool and
+players; adding them makes it worse (-0.020 nats), and no single family (economy, clutch, opening, pressure rounds, elimination /
+decider records) helps beyond noise. The L2 line on 1,922 Matches says the same for the results-only pressure features
+(-0.001, interval includes zero).
+
+**What more data would do:** the per-Match standard deviation of the loss difference is 0.120. To detect a gain of 0.005 nats
+with 80% power at the 90% level you need about **3,570 Matches** with demo features for both teams, 15 times the 243 evaluated here and
+more than the whole scored set (2,087). A 0.01-nat gain needs about 890. So the question "is there a small real effect" cannot be
+answered with this archive; the question "is it a big win" can: no. Demos of the other ~470 selected Matches would raise n from 243
+to perhaps 450 and would still be too few for small effects. Recommendation: do not spend more demo downloads (and no further
+IP-risking collection) for the forecaster; keep the tables for descriptive use (team profiles in the Rationale) only.
+
+## Caveats
+
+- Only 10 Events and 243 Matches in the evaluation set; the demo window is short (rates are built from a handful of maps per team);
+  the effect size that could be detected at this n is about 0.02-0.03 nats.
+- Team ids of 10% of team-maps came from a clan-name similarity fallback; the team-level rates are noisy by construction.
+- `lgbm-ext` predictions were fitted by Event on the full extended archive; the demo model is stacked on its predictions, so any
+  overlap with information it already holds (ratings, form, players) is by design removed.
+- 469 of the 892 selected Matches have no demo (the demo CDN blocked our IPs on 2026-11-29); the evaluated Matches are those whose teams
+  appear in the 423 parsed ones.
+- No holdout data were read; no download was made for this step.
