@@ -44,6 +44,23 @@ async fn outcome() -> PickemOutcome {
     pickem::run(&lab(), &options()).await.unwrap()
 }
 
+/// Runs `lab` on its own thread and runtime, so independent runs of a test
+/// overlap (each takes seconds).
+fn run_on_thread(lab: Lab) -> std::thread::JoinHandle<Result<PickemOutcome>> {
+    run_with_on_thread(lab, options())
+}
+
+fn run_with_on_thread(
+    lab: Lab,
+    options: PickemOptions,
+) -> std::thread::JoinHandle<Result<PickemOutcome>> {
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move { pickem::run(&lab, &options).await })
+    })
+}
+
 /// `outcome()`, computed once for the tests that only read it.
 fn shared() -> &'static PickemOutcome {
     static RUN: std::sync::OnceLock<PickemOutcome> = std::sync::OnceLock::new();
@@ -253,25 +270,26 @@ async fn a_view_holding_a_result_or_a_later_round_pairing_aborts_the_run() {
             }),
         ),
     ];
-    for (i, (stage, mutate)) in leaks.iter().enumerate() {
+    // The four runs are independent: they overlap.
+    let mut runs = Vec::new();
+    for (stage, mutate) in leaks.iter() {
         let mut archive = ReplayArchive::load(&fixtures()).unwrap();
         mutate(&mut archive.stages[*stage].opening.as_mut().unwrap().value);
-        let lab = Lab::new(archive).unwrap();
-        let err = pickem::run(&lab, &options()).await.err().expect("the run aborts");
-        assert!(err.is::<TemporalLeakError>(), "leak {i}: {err}");
+        runs.push(run_on_thread(Lab::new(archive).unwrap()));
     }
     // A view revised at or after the Stage's first Match aborts too.
     let mut archive = ReplayArchive::load(&fixtures()).unwrap();
     let cutoff = archive.stages[swiss].cutoff;
     archive.stages[swiss].opening.as_mut().unwrap().observed_at = cutoff;
-    let lab = Lab::new(archive).unwrap();
-    let err = pickem::run(&lab, &options()).await.err().expect("the run aborts");
-    assert!(err.is::<TemporalLeakError>(), "{err}");
+    runs.push(run_on_thread(Lab::new(archive).unwrap()));
+    for (i, run) in runs.into_iter().enumerate() {
+        let err = run.join().unwrap().err().expect("the run aborts");
+        assert!(err.is::<TemporalLeakError>(), "leak {i}: {err}");
+    }
 }
 
 #[tokio::test]
 async fn a_later_result_changes_no_pickem_made_before_it() {
-    let base = shared();
     // Flip every result of the last Stage of the archive: nothing submitted for
     // an earlier Stage of another Event can move.
     let mut archive = ReplayArchive::load(&fixtures()).unwrap();
@@ -294,7 +312,10 @@ async fn a_later_result_changes_no_pickem_made_before_it() {
             };
         }
     }
-    let changed = pickem::run(&Lab::new(archive).unwrap(), &options()).await.unwrap();
+    // The shared run and the changed one overlap.
+    let changed = run_on_thread(Lab::new(archive).unwrap());
+    let base = shared();
+    let changed = changed.join().unwrap().unwrap();
     for sub in base.submitted.iter().filter(|s| !flipped.contains(&s.stage_id)) {
         let same = changed
             .submitted
@@ -307,8 +328,13 @@ async fn a_later_result_changes_no_pickem_made_before_it() {
 
 #[tokio::test]
 async fn the_simulation_is_seeded_so_the_same_seed_gives_the_same_pickems() {
+    // The three runs are independent: they overlap.
+    let mut other = lab();
+    other.protocol.seed += 1;
+    let second = run_on_thread(lab());
+    let third = run_on_thread(other);
     let first = shared();
-    let second = outcome().await;
+    let (second, third) = (second.join().unwrap().unwrap(), third.join().unwrap().unwrap());
     let payloads = |o: &PickemOutcome| {
         o.submitted
             .iter()
@@ -320,9 +346,6 @@ async fn the_simulation_is_seeded_so_the_same_seed_gives_the_same_pickems() {
         serde_json::to_string(&first.report).unwrap(),
         serde_json::to_string(&second.report).unwrap()
     );
-    let mut other = lab();
-    other.protocol.seed += 1;
-    let third = pickem::run(&other, &options()).await.unwrap();
     assert_ne!(
         serde_json::to_string(&first.report).unwrap(),
         serde_json::to_string(&third.report).unwrap(),
@@ -332,6 +355,9 @@ async fn the_simulation_is_seeded_so_the_same_seed_gives_the_same_pickems() {
 
 #[tokio::test]
 async fn the_variance_seeking_variant_changes_a_pickem_only_where_the_bot_trails() {
+    // Without simulated Members there is no one to trail: the variant is the
+    // baseline. That run overlaps the shared one.
+    let alone = run_with_on_thread(lab(), PickemOptions { members: 0, ..options() });
     let out = shared();
     let baseline = |stage: i64| {
         out.submitted
@@ -363,10 +389,7 @@ async fn the_variance_seeking_variant_changes_a_pickem_only_where_the_bot_trails
             assert!(!row.trailing, "{} has no Leaderboard yet", row.stage);
         }
     }
-    // Without simulated Members there is no one to trail: the variant is the baseline.
-    let alone = pickem::run(&lab, &PickemOptions { members: 0, ..options() })
-        .await
-        .unwrap();
+    let alone = alone.join().unwrap().unwrap();
     assert!(alone.report.stages.iter().all(|r| !r.trailing));
     assert_eq!(alone.report.variants[3].difference, Some(0.0));
 }

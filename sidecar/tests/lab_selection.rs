@@ -27,6 +27,25 @@ fn whole() -> ReplayArchive {
     ReplayArchive::load(&fixtures()).unwrap()
 }
 
+/// Runs each lab on its own thread and runtime, so the independent runs of a
+/// test overlap instead of following one another. Outcomes come back in order.
+fn run_each(labs: Vec<Lab>) -> Vec<Result<LabOutcome>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = labs
+            .into_iter()
+            .map(|lab| {
+                scope.spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(lab.run()))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// `run_each` for runs that must all succeed.
+fn run_all(labs: Vec<Lab>) -> Vec<LabOutcome> {
+    run_each(labs).into_iter().map(|r| r.unwrap()).collect()
+}
+
 fn candidate<'a>(outcome: &'a LabOutcome, name: &str) -> &'a CandidateReport {
     outcome
         .report
@@ -144,7 +163,6 @@ fn reverse(archive: &mut ReplayArchive, needle: &str) {
 
 #[tokio::test]
 async fn no_weight_is_fitted_on_a_match_of_the_evaluated_event_or_a_later_one() {
-    let base = Lab::new(whole()).unwrap().run().await.unwrap();
     let weights = |o: &LabOutcome| -> Vec<(String, Option<Value>)> {
         candidate(o, "learned_weights")
             .per_event
@@ -152,15 +170,20 @@ async fn no_weight_is_fitted_on_a_match_of_the_evaluated_event_or_a_later_one() 
             .map(|e| (e.title.clone(), e.parameters.clone()))
             .collect()
     };
+    let mut reversed_singapore = whole();
+    reverse(&mut reversed_singapore, "Singapore");
+    let mut reversed_cologne = whole();
+    reverse(&mut reversed_cologne, "Cologne");
+    let [base, singapore, cologne]: [LabOutcome; 3] = run_all(vec![
+        Lab::new(whole()).unwrap(),
+        Lab::new(reversed_singapore).unwrap(),
+        Lab::new(reversed_cologne).unwrap(),
+    ])
+    .try_into()
+    .unwrap_or_else(|_| unreachable!());
     // Reversing Singapore, the last Event, changes no fitted weight at all.
-    let mut archive = whole();
-    reverse(&mut archive, "Singapore");
-    let singapore = Lab::new(archive).unwrap().run().await.unwrap();
     assert_eq!(weights(&base), weights(&singapore));
     // Reversing Cologne changes Singapore's weights only.
-    let mut archive = whole();
-    reverse(&mut archive, "Cologne");
-    let cologne = Lab::new(archive).unwrap().run().await.unwrap();
     for (b, c) in weights(&base).iter().zip(weights(&cologne)) {
         if b.0.contains("Singapore") {
             assert_ne!(b.1, c.1, "Singapore is fitted on Cologne");
@@ -172,8 +195,15 @@ async fn no_weight_is_fitted_on_a_match_of_the_evaluated_event_or_a_later_one() 
 
 #[tokio::test]
 async fn forward_selection_is_deterministic_and_lists_the_order_and_what_each_added() {
-    let one = lab_with_holdout(whole()).run().await.unwrap();
-    let two = lab_with_holdout(whole()).run().await.unwrap();
+    let mut other = lab_with_holdout(whole());
+    other.protocol.seed = 1;
+    let [one, two, other]: [LabOutcome; 3] = run_all(vec![
+        lab_with_holdout(whole()),
+        lab_with_holdout(whole()),
+        other,
+    ])
+    .try_into()
+    .unwrap_or_else(|_| unreachable!());
     let s = &one.report.selection;
     assert_eq!(
         s, &two.report.selection,
@@ -232,9 +262,6 @@ async fn forward_selection_is_deterministic_and_lists_the_order_and_what_each_ad
     let mean = scored.iter().sum::<f64>() / scored.len() as f64;
     assert!((mean - before).abs() < 1e-12, "{mean} vs {before}");
     // The order does not depend on the bootstrap seed.
-    let mut other = lab_with_holdout(whole());
-    other.protocol.seed = 1;
-    let other = other.run().await.unwrap();
     assert_eq!(other.report.selection.frozen, s.frozen);
 
     let md = one.report.markdown();
@@ -427,6 +454,8 @@ fn the_run_record_says_whether_the_holdout_was_evaluated() {
         .arg("--out")
         .arg(out.path())
         .args(["--resamples", "200"])
+        // The catch-up and Pick'em simulations are not what this test checks.
+        .args(["--catch-up-trials", "8", "--pickem-simulations", "20"])
         .env_remove("SIDECAR_CONFIG")
         .env_remove("ODDSPAPI_API_KEY")
         .output()
@@ -686,25 +715,29 @@ async fn a_recorded_holdout_evaluation_is_only_reproduced() {
         evaluated_at,
     };
 
-    let mut again = lab_with_holdout(whole());
-    again.freeze = Some(freeze(&first.report.archive_digest, &record));
-    let reproduced = again.run().await.unwrap();
+    // The reproduction, two runs that must be refused, and a selection that
+    // changes (here, no promoted signal), which refuses too; they overlap.
+    let frozen = |digest: &str, combination: &str| {
+        let mut lab = lab_with_holdout(whole());
+        lab.freeze = Some(freeze(digest, combination));
+        lab
+    };
+    let mut fewer = frozen(&first.report.archive_digest, &record);
+    fewer.signals = vec![signals::by_name("head_to_head").unwrap()];
+    let mut results = run_each(vec![
+        frozen(&first.report.archive_digest, &record),
+        frozen("another archive", record.as_str()),
+        frozen(&first.report.archive_digest, "evaluated: something_else"),
+        fewer,
+    ])
+    .into_iter();
+    let reproduced = results.next().unwrap().unwrap();
     assert_eq!(reproduced.holdout, first.holdout);
-
-    for (digest, combination) in [
-        ("another archive", record.as_str()),
-        (first.report.archive_digest.as_str(), "evaluated: something_else"),
-    ] {
-        let mut other = lab_with_holdout(whole());
-        other.freeze = Some(freeze(digest, combination));
-        let err = other.run().await.err().expect("refused");
+    for refused in results.by_ref().take(2) {
+        let err = refused.err().expect("refused");
         assert!(err.to_string().contains("already evaluated"), "{err}");
     }
-    // A selection that changes refuses too: here, no promoted signal.
-    let mut fewer = lab_with_holdout(whole());
-    fewer.signals = vec![signals::by_name("head_to_head").unwrap()];
-    fewer.freeze = Some(freeze(&first.report.archive_digest, &record));
-    assert!(fewer.run().await.is_err());
+    assert!(results.next().unwrap().is_err());
 }
 
 // Finding 14 (review of 6eea194): the published report says when the Holdout

@@ -445,10 +445,22 @@ async fn recorded_answers_reproduce_the_tables_without_a_provider_call() {
     assert_eq!(&replayed.single, &track.single);
     assert_eq!(&replayed.debate, &track.debate);
 
-    let (a, b) = (
-        compare(&archive, track).await,
-        compare(&archive, &replayed).await,
-    );
+    // The two comparisons are independent: they overlap.
+    let (a, b) = std::thread::scope(|scope| {
+        let archive = &archive;
+        let (replayed, track) = (&replayed, track);
+        let a = scope.spawn(move || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(compare(archive, track))
+        });
+        let b = scope.spawn(move || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(compare(archive, replayed))
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
     assert_eq!(
         serde_json::to_value(&a.profiles).unwrap(),
         serde_json::to_value(&b.profiles).unwrap()
@@ -688,6 +700,15 @@ fn run_lab(out: &Path, extra: &[&str]) -> std::process::Output {
 
 #[tokio::test]
 async fn the_lab_subcommand_replays_recorded_answers_and_writes_the_llm_report() {
+    // The run without --llm or --answers needs no track: it overlaps the track.
+    let plain = tempfile::tempdir().unwrap();
+    let plain_run = std::thread::scope(|scope| {
+        let plain_run = scope.spawn(|| {
+            run_lab(plain.path(), &["--resamples", "100", "--signal", llm::NAME])
+        });
+        let _ = shared_track();
+        plain_run.join().unwrap()
+    });
     let (track, _) = shared_track();
     let work = tempfile::tempdir().unwrap();
     let answers = work.path().join("answers.json");
@@ -734,12 +755,10 @@ async fn the_lab_subcommand_replays_recorded_answers_and_writes_the_llm_report()
     assert_eq!(back, track.recorded);
 
     // Without --llm or --answers the track is not run and says how to run it.
-    let plain = tempfile::tempdir().unwrap();
-    let run = run_lab(plain.path(), &["--resamples", "100", "--signal", llm::NAME]);
     assert!(
-        run.status.success(),
+        plain_run.status.success(),
         "{}",
-        String::from_utf8_lossy(&run.stderr)
+        String::from_utf8_lossy(&plain_run.stderr)
     );
     let md = std::fs::read_to_string(plain.path().join("llm.md")).unwrap();
     assert!(md.contains("--budget claude=<RUNS>"), "{md}");

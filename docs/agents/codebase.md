@@ -18,6 +18,27 @@ First time: `npm install` in `web/`. No database setup: the binary creates and m
 
 Before reporting a ticket done, run `cargo test`, `npm run build` and `npm run check:locales`.
 
+## Running tests fast
+
+The suites are compute-heavy (backtests, the Signal Lab, simulations), so the speed of `cargo test` is kept on purpose. A full `cargo test` runs in about 4 to 5 minutes on a 12-core Windows machine (it was about 20).
+
+| When | Command |
+|---|---|
+| While iterating | One target: `cargo test -p kallbet-ai --test lab_pickem` (any file in `sidecar/tests/`; `-p kallbet --test api_leagues` for the server). Add a test name to run just it: `cargo test -p kallbet-ai --test lab_pickem the_verdict`. |
+| Before reporting done | The full `cargo test`, `npm run build`, `npm run check:locales`. |
+| Before merging to `main` or deploying | `cargo test --release -- --ignored` too. |
+
+What makes it fast, and what to keep doing:
+
+- `Cargo.toml` builds dependencies at `opt-level = 3` and the workspace crates at `opt-level = 1` in the dev and test profile, with debug assertions and overflow checks on and debuginfo cut to line tables (backtraces and line breakpoints still work). A clean build costs more than at `opt-level = 0`; an edit to one sidecar file rebuilds in about a minute either way. If you need full variable inspection in a debugger, set `debug = true` and `opt-level = 0` locally and do not commit it.
+- The sidecar tests build `kallbet-ai` with the `test-fast-sqlite` feature (a dev-dependency on itself in `sidecar/Cargo.toml`): the audit store skips fsync and keeps its rollback journal in memory. The shipped sidecar never enables it.
+- A test that checks a property takes a sample, not the whole fixture: for example the Python feature parity test runs every 10th archived case by default. Its exhaustive twin is `#[ignore = "..."]` with the command to run it. Every `#[ignore]` test of ours must pass when run, and nobody weakens the default test's assertions to make room for it.
+- A test that runs the lab CLI passes `--catch-up-trials 8 --pickem-simulations 20` unless it is about those simulations: the defaults (2000 trials, 5000 Pick'em simulations) take a minute.
+- Tests that run the same expensive thing share it (`OnceLock`, see `shared()` in `lab_pickem.rs`); independent runs inside one test go on their own threads.
+- Some `#[ignore]` tests were there before and need the network, Chrome or real subscriptions (`debate_live`, `llm_live`, `hltv_live`, `liquipedia_live`); `--ignored` runs them too, so filter by name when you have none of those.
+
+`cargo-nextest` (`cargo install cargo-nextest --locked`, then `cargo nextest run`) runs the test binaries in parallel instead of one after another and is faster still. It is optional: nothing here depends on it, and it does not run doctests (`cargo test --doc`).
+
 ## Backend map (`src/`)
 
 | Path | Holds |

@@ -10,6 +10,10 @@ default = []
 # the sidecar image enables it with the build argument KALLBET_AI_FEATURES
 # (docs/deploy.md, "HLTV impersonation build").
 hltv-impersonate = ["hltv-client/impersonate"]
+# Audit store without fsync or an on-disk journal. Never enabled by a build
+# of the sidecar itself: only the dev-dependency on this crate below turns it
+# on, so `cargo test` is fast and the shipped binary keeps full durability.
+test-fast-sqlite = []
 
 [dependencies]
 async-trait = "0.1.92"
@@ -32,6 +36,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+kallbet-ai = { path = ".", features = ["test-fast-sqlite"] }
 kallbet = { path = ".." }
 axum = "0.8.9"
 tempfile = "3.27.0"
