@@ -19,3 +19,9 @@ No file contains any credential, cookie, API key, or bearer token.
 | `hltv-mapstats-230770-403-challenge.html` | HLTV | `GET https://www.hltv.org/stats/matches/mapstatsid/230770/heroic-vs-sharks` (iOS-app probe #5, same fixed client) | 403 | 2026-11-26 | 5,664 B raw, `cf-mitigated: challenge` ("Just a moment..."). Triggered the non-negotiable stop rule; all HLTV probing stopped immediately after this 5th request. |
 
 Probe #2 (`GET https://www.hltv.org/matches/2395002/match`) returned HTTP 301 (0-byte canonical slug redirect, no `cf-mitigated` header) and is recorded in the findings document.
+
+## Feature store (ticket #69)
+
+| File | Source | Notes |
+|---|---|---|
+| `hltv-ranking-2026-11-23-top3.html.gz` | HLTV `GET https://www.hltv.org/ranking/teams/2026/november/23`, saved by the research collector (`target/research-archive-ext/hltv/ranking/hltv-ranking-2026-11-23.html.gz`) | Trimmed: only the canonical `<link>` and the first three `.ranked-team` blocks (FURIA, Vitality, Spirit), unedited; no odds or betting markup. Used by `tests/feature_store.rs`. |
