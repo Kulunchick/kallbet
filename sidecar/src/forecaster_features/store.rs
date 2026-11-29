@@ -95,13 +95,63 @@ pub struct FeatureRows {
     pub pages: Vec<Observation<PageFacts>>,
 }
 
+impl FeatureRows {
+    /// Splits an answer into its history prefix (`results`, `hltv`,
+    /// `ranking_weeks`, `rank_badges`) and the request's own rows (`market`,
+    /// `vrs`, `pages`).
+    pub fn split(mut self) -> (FeatureRows, FeatureRows) {
+        let own = FeatureRows {
+            market: std::mem::take(&mut self.market),
+            vrs: std::mem::take(&mut self.vrs),
+            pages: std::mem::take(&mut self.pages),
+            ..FeatureRows::default()
+        };
+        (self, own)
+    }
+}
+
+/// The rows of requests that share one cutoff (#74): the history prefix
+/// once, and each request's own rows (`market`, `vrs`, `pages`; its history
+/// fields empty), in request order.
+#[derive(Debug, Clone, Default)]
+pub struct FeatureBatch {
+    pub history: FeatureRows,
+    pub own: Vec<FeatureRows>,
+}
+
 /// Return the history prefix (including other teams for Elo), ranking weeks,
 /// and request-oriented market, VRS and pre-match observations. Omit rows
 /// whose finish is unknown. For historical results, LAN comes from the linked
 /// HLTV record. Team strings in rows and requests are canonical team keys.
+///
+/// The history prefix depends on the cutoff alone; only the market, VRS and
+/// page rows are the request's. [`Self::feature_batch`] and
+/// [`Self::feature_own_rows`] use that to read the history once for many
+/// requests; their defaults go through `feature_rows`.
 #[async_trait::async_trait]
 pub trait FeatureStore: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     async fn feature_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, Self::Error>;
+
+    /// The rows of `requests`, which must share one cutoff: the history
+    /// prefix once and each request's own rows. Equal to `feature_rows` of
+    /// each request, split.
+    async fn feature_batch(&self, requests: &[FeatureRequest]) -> Result<FeatureBatch, Self::Error> {
+        let mut batch = FeatureBatch::default();
+        for (i, request) in requests.iter().enumerate() {
+            let (history, own) = self.feature_rows(request).await?.split();
+            if i == 0 {
+                batch.history = history;
+            }
+            batch.own.push(own);
+        }
+        Ok(batch)
+    }
+
+    /// Only the request's own rows (`market`, `vrs`, `pages`), for a caller
+    /// that already holds the history prefix at the request's cutoff.
+    async fn feature_own_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, Self::Error> {
+        Ok(self.feature_rows(request).await?.split().1)
+    }
 }

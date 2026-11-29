@@ -5,7 +5,7 @@
 //! Point in time: `feature_rows` returns only rows whose `finished_at` is
 //! strictly before the request's cutoff (the engine checks again on its own).
 use crate::forecaster_features::store::{
-    FeatureRequest, FeatureRows, FeatureStore, HltvRecord, Observation, PageFacts, PlayedMap,
+    FeatureBatch, FeatureRequest, FeatureRows, FeatureStore, HltvRecord, Observation, PageFacts, PlayedMap,
     RankingEntry, ResultRow, Timestamp, VrsEstimate,
 };
 use crate::team_names::team_key;
@@ -1042,15 +1042,11 @@ pub fn engine_details(d: &Value) -> Value {
     })
 }
 
-#[async_trait::async_trait]
-impl FeatureStore for SqliteFeatureStore {
-    type Error = StoreError;
-
-    async fn feature_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, StoreError> {
-        let cutoff = request.cutoff;
-        let history = self.history().await?;
+impl SqliteFeatureStore {
+    /// The history prefix at `cutoff`: rows observed strictly before it.
+    fn history_rows(history: &History, cutoff: Timestamp) -> FeatureRows {
         let visible = |at: Timestamp| at < cutoff;
-        let mut rows = FeatureRows {
+        FeatureRows {
             results: history
                 .results
                 .iter()
@@ -1076,7 +1072,19 @@ impl FeatureStore for SqliteFeatureStore {
                 .cloned()
                 .collect(),
             ..FeatureRows::default()
-        };
+        }
+    }
+
+    /// The request's own rows: market and VRS observations, the Valve
+    /// standing before the cutoff, and its pre-match pages.
+    async fn own_rows(
+        &self,
+        request: &FeatureRequest,
+        history: &History,
+    ) -> Result<FeatureRows, StoreError> {
+        let cutoff = request.cutoff;
+        let visible = |at: Timestamp| at < cutoff;
+        let mut rows = FeatureRows::default();
         for (at, value, flip) in self.observations(ObservationKind::Market, request).await? {
             let p = value
                 .as_f64()
@@ -1110,7 +1118,46 @@ impl FeatureStore for SqliteFeatureStore {
                 });
             }
         }
-        rows.pages = self.pages(request, &history).await?;
+        rows.pages = self.pages(request, history).await?;
         Ok(rows)
+    }
+}
+
+#[async_trait::async_trait]
+impl FeatureStore for SqliteFeatureStore {
+    type Error = StoreError;
+
+    async fn feature_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, StoreError> {
+        let history = self.history().await?;
+        let mut rows = Self::history_rows(&history, request.cutoff);
+        let own = self.own_rows(request, &history).await?;
+        rows.market = own.market;
+        rows.vrs = own.vrs;
+        rows.pages = own.pages;
+        Ok(rows)
+    }
+
+    /// The history prefix is read and filtered once for the whole batch.
+    async fn feature_batch(&self, requests: &[FeatureRequest]) -> Result<FeatureBatch, StoreError> {
+        let history = self.history().await?;
+        let Some(first) = requests.first() else {
+            return Ok(FeatureBatch::default());
+        };
+        if requests.iter().any(|r| r.cutoff != first.cutoff) {
+            return Err(StoreError::Invalid("a feature batch shares one cutoff".into()));
+        }
+        let mut own = Vec::with_capacity(requests.len());
+        for request in requests {
+            own.push(self.own_rows(request, &history).await?);
+        }
+        Ok(FeatureBatch {
+            history: Self::history_rows(&history, first.cutoff),
+            own,
+        })
+    }
+
+    async fn feature_own_rows(&self, request: &FeatureRequest) -> Result<FeatureRows, StoreError> {
+        let history = self.history().await?;
+        self.own_rows(request, &history).await
     }
 }
