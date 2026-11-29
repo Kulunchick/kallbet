@@ -85,6 +85,36 @@ logit had fewer than 200 earlier Matches (32% of "S/A other" and 31% of qualifie
 scored S/A Matches) now rank a team's candidates by decayed rating instead of in arbitrary order.
 Neither changed a primary number.
 
+### (b′) MVP re-declared: highest series rating (operator decision, 2026-11-29)
+
+The operator defined KallBet's match MVP as the player with the highest rating over the whole
+series, not the HLTV viewer vote. This replaces (b)'s primary. The vote-based (b) stays below as
+the earlier analysis. **Not blind:** the first run already reported a "rating / prev"
+row (exploratory, tie rule ADR → kills − deaths → id). The rule below was fixed after
+seeing that row, so read its result as a confirmation on the same data, not a fresh test.
+
+- **Primary label `rating`:** the highest series rating over all maps of the series (HLTV's
+  series total, scope "all"). That is Rating 3.0 for Matches from 2023-10-16 (HLTV recomputed them) and
+  Rating 2.0 before 2023-10-08. The two are not on one scale, but every scored S/A Match (from
+  2024-07-29) and nearly all of its history are 3.0; the 2.0 pages are the 93 earliest HLTV
+  records (2023-08-30 to 2023-10-08) and only feed player history. **Tie rule:** more maps played
+  in the series (per-map stat rows), then higher series ADR, then higher kills − deaths, then
+  lower HLTV player id. How often the top rating is tied, and how often each step settles it, is
+  reported.
+- **Secondary label `adr` (date-stable):** the highest series ADR. Ties: more maps played, then
+  higher kills − deaths, then higher rating, then lower player id.
+- Everything else as declared in (b): candidates are the previous match's five (page lineup as
+  fallback). The model is P(MVP on T) × conditional logit, with its "earlier MVP share" feature
+  computed for the same label. Baselines are uniform, best prior-rated overall and best
+  prior-rated on the predicted winner. Metrics are top-1 and top-3 with 90% Event-bootstrap
+  intervals (2000 resamples, seed 33), calibration of P(top-1) and the share of MVPs from the
+  winning team. Evaluation is on the scored S/A Matches (all formats); other tiers are reported
+  separately. Holdout stays untouched.
+- **Primary question:** top-1 hit rate of the model, `rating` label, previous-five candidates.
+  **Rule:** the model "beats the simple rule" only if the 90% interval of its top-1 minus "best
+  prior-rated player on the predicted winner" lies wholly above zero. The same comparison on `adr`
+  is secondary.
+
 ## Answers (written after the run)
 
 Data: 11,064 Bo3/Bo5 Matches of the extended table with a valid map score, 10,929 with an
