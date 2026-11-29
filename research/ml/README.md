@@ -21,6 +21,8 @@ uv run pytest -q                # leak tests, HLTV point-in-time checks, walk-fo
 uv run python -m kbml.report    # phase 2: primary config, all models, ablation → REPORT.md (~20 min)
 uv run python -m kbml.pickem_check --runs 200000 --jobs 3   # 28-stage Swiss Pick'em replay → PICKEM.md
 uv run python -m kbml.pickem_forecast --device numpy        # Singapore Stage 2 forecast → forecasts/ (CPU)
+uv run python -m kbml.score_mvp_data      # exact score / MVP inputs: all-tier lgbm-ext walk-forward, POTM, player stats (~10 min)
+uv run python -m kbml.score_mvp_report    # exact score and MVP study → SCORE_MVP.md (~3.5 min)
 ```
 
 GPU (optional): the `gpu` dependency group swaps in the CUDA 13.2 build of the same torch. Keep it in
