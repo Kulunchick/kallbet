@@ -8,6 +8,19 @@ pub enum Policy {
     MarketOnly,
     HybridAnchored,
     Promoted { name: String, report: PathBuf },
+    /// The calibrated forecaster (#72), opt-in: `models` is the directory of
+    /// the exported model files (`lgbm-ext.json` + `.txt`, `logreg-ext.json`).
+    Forecaster {
+        variant: crate::forecaster::live::Variant,
+        models: PathBuf,
+        /// The Event tier of the bot's Leagues (`s`, `a`, `b`, `c`); KallBet
+        /// Leagues follow tier-S Events.
+        #[serde(default = "default_event_tier")]
+        event_tier: String,
+    },
+}
+fn default_event_tier() -> String {
+    "s".into()
 }
 #[derive(Clone, Deserialize)]
 pub struct BotProfile {
@@ -71,6 +84,17 @@ impl Config {
                 return Err("duplicate bot_key".into());
             }
         }
+        for bot in &config.bots {
+            if let Policy::Forecaster { event_tier, .. } = &bot.policy
+                && !["s", "a", "b", "c"].contains(&event_tier.as_str())
+            {
+                return Err(format!(
+                    "{}: event_tier {event_tier} is not one of s, a, b, c",
+                    bot.bot_key
+                )
+                .into());
+            }
+        }
         for (key, cfg) in &config.catch_up {
             let bot = config
                 .bots
@@ -78,11 +102,11 @@ impl Config {
                 .find(|b| &b.bot_key == key)
                 .ok_or_else(|| format!("catch_up names {key}, which is no bot"))?;
             cfg.check()?;
-            // The DP only helps with calibrated probabilities (CATCHUP.md); until the
-            // forecaster (#72) lands, the only calibrated input is a promoted signal.
-            if !matches!(bot.policy, Policy::Promoted { .. }) {
+            // The DP only helps with calibrated probabilities (CATCHUP.md): the
+            // forecaster's (#72) or a promoted signal's.
+            if !matches!(bot.policy, Policy::Promoted { .. } | Policy::Forecaster { .. }) {
                 return Err(format!(
-                    "catch_up for {key}: the DP needs a calibrated probability, and only a Promoted policy gives one; it refuses to run on the raw anchor"
+                    "catch_up for {key}: the DP needs a calibrated probability, and only a Forecaster or Promoted policy gives one; it refuses to run on the raw anchor"
                 )
                 .into());
             }

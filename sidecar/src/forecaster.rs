@@ -12,9 +12,10 @@
 //! `p = (f(x) + 1 - f(swap x)) / 2`, clipped to `[1e-6, 1 - 1e-6]`, so
 //! P(A beats B) = 1 - P(B beats A) exactly.
 //!
-//! Nothing here is live yet: the promotion option that uses it is #72.
+//! The live bot runs it through the `Forecaster` policy ([`live`], #72).
 pub mod features;
 mod lightgbm;
+pub mod live;
 
 use crate::Result;
 use chrono::{DateTime, Utc};
@@ -95,33 +96,56 @@ fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// What kind of problem kept a model from loading: the live bot names it when
+/// the anchor decides instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadProblem {
+    /// The metadata or the LightGBM text model is not there.
+    NoModelFile,
+    /// The model's feature order or antisymmetric flags differ from the code's.
+    FeatureOrder,
+    /// Anything else: unreadable, unknown format, missing provenance, bad parameters.
+    Invalid,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct LoadError {
+    pub problem: LoadProblem,
+    pub message: String,
+}
+
+/// A model whose columns differ from the code's (kept apart from other errors).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct FeatureOrderMismatch(String);
+
 /// Checks the model's columns against the code's, naming the first difference.
-fn check_features(meta: &Metadata, expected: &[Feature]) -> Result<()> {
+fn check_features(meta: &Metadata, expected: &[Feature]) -> Result<(), FeatureOrderMismatch> {
+    let mismatch = |text: String| Err(FeatureOrderMismatch(text));
     if meta.antisymmetric.len() != meta.features.len() {
-        return Err("feature and antisymmetric lists differ in length".into());
+        return mismatch("feature and antisymmetric lists differ in length".into());
     }
     let found = meta.features.iter().zip(&meta.antisymmetric);
     for (i, (feature, (name, &anti))) in expected.iter().zip(found).enumerate() {
         if feature.name != name {
-            return Err(format!(
+            return mismatch(format!(
                 "feature order differs from the code's at column {i}: model has {name}, code expects {}",
                 feature.name
-            )
-            .into());
+            ));
         }
         if feature.antisymmetric != anti {
-            return Err(
-                format!("feature {name}: antisymmetric flag differs from the code's").into(),
-            );
+            return mismatch(format!(
+                "feature {name}: antisymmetric flag differs from the code's"
+            ));
         }
     }
     if meta.features.len() != expected.len() {
-        return Err(format!(
+        return mismatch(format!(
             "model has {} features, code expects {}",
             meta.features.len(),
             expected.len()
-        )
-        .into());
+        ));
     }
     Ok(())
 }
@@ -129,8 +153,23 @@ fn check_features(meta: &Metadata, expected: &[Feature]) -> Result<()> {
 impl Forecaster {
     /// Loads and validates a metadata JSON. A LightGBM model's text file is
     /// read from the same directory under the name the metadata gives.
-    pub fn load(path: &Path) -> Result<Self> {
-        Self::read(path).map_err(|error| format!("forecaster ({}): {error}", path.display()).into())
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
+        Self::read(path).map_err(|error| {
+            let problem = if error.is::<FeatureOrderMismatch>() {
+                LoadProblem::FeatureOrder
+            } else if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                LoadProblem::NoModelFile
+            } else {
+                LoadProblem::Invalid
+            };
+            LoadError {
+                problem,
+                message: format!("forecaster ({}): {error}", path.display()),
+            }
+        })
     }
 
     fn read(path: &Path) -> Result<Self> {

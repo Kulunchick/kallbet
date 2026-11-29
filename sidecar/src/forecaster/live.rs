@@ -1,0 +1,472 @@
+//! The calibrated forecaster on a live bot (#72): the opt-in `Forecaster`
+//! policy. Features come through the [`FeatureStore`] port as of the Match
+//! cutoff (rows finished strictly before it), the exported model files give
+//! P(team A wins), and the Rationale states that calibrated percentage with
+//! the model's name and version (its training cutoff). When the forecaster
+//! cannot predict a Match, the anchor decides and the Rationale says why:
+//! missing inputs, no model file, or a model whose feature order differs from
+//! the code's.
+//!
+//! [`LiveForecaster::pairwise`] is the Pick'em hook (#74): P(A beats B) for
+//! any two teams and a format at a cutoff, a hypothetical pairing (no Match
+//! page, so page features take the missing-data path).
+
+use super::{Forecaster, LGBM, LOGREG, LoadProblem};
+use crate::adapters::lab::MatchView;
+use crate::catchup::{Calibration, Input, ProbabilityInput};
+use crate::forecaster_features::store::{FeatureRequest, FeatureRows, FeatureStore, Observation};
+use crate::forecaster_features::{p3_all, p3_rw};
+use crate::promotion::Live;
+use crate::team_names::team_key;
+use crate::*;
+use serde::Deserialize;
+use serde_json::json;
+use std::path::Path;
+
+/// Which forecaster a bot runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum Variant {
+    /// LightGBM on `p3_all`.
+    #[serde(rename = "lgbm-ext")]
+    LgbmExt,
+    /// Logistic regression on `p3_rw`.
+    #[serde(rename = "logreg-ext")]
+    LogregExt,
+    /// Both, averaged 0.5/0.5 in logit.
+    #[serde(rename = "ensemble")]
+    Ensemble,
+}
+
+impl Variant {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LgbmExt => LGBM,
+            Self::LogregExt => LOGREG,
+            Self::Ensemble => "ensemble",
+        }
+    }
+
+    /// The model files it reads, by forecaster name.
+    pub fn models(self) -> &'static [&'static str] {
+        match self {
+            Self::LgbmExt => &[LGBM],
+            Self::LogregExt => &[LOGREG],
+            Self::Ensemble => &[LGBM, LOGREG],
+        }
+    }
+}
+
+/// Why the forecaster gave no probability, so the anchor decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// The feature store gave nothing usable for the Match (detail in English).
+    MissingInputs(String),
+    /// A model file is not there.
+    NoModelFile(String),
+    /// A model's feature order differs from the code's.
+    FeatureOrder(String),
+    /// A model file is there but could not be used.
+    InvalidModel(String),
+}
+
+impl Fallback {
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::MissingInputs(d)
+            | Self::NoModelFile(d)
+            | Self::FeatureOrder(d)
+            | Self::InvalidModel(d) => d,
+        }
+    }
+
+    /// The reason in the three interface languages (en, ru, uk).
+    fn localized(&self) -> [&'static str; 3] {
+        match self {
+            Self::MissingInputs(_) => [
+                "missing inputs",
+                "не хватает входных данных",
+                "бракує вхідних даних",
+            ],
+            Self::NoModelFile(_) => ["no model file", "нет файла модели", "немає файлу моделі"],
+            Self::FeatureOrder(_) => [
+                "the model's feature order differs from the code's",
+                "порядок признаков модели не совпадает с кодом",
+                "порядок ознак моделі не збігається з кодом",
+            ],
+            Self::InvalidModel(_) => [
+                "the model file is invalid",
+                "файл модели недействителен",
+                "файл моделі недійсний",
+            ],
+        }
+    }
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.localized()[0], self.detail())
+    }
+}
+
+/// The feature store as an object: any [`FeatureStore`] is one.
+#[async_trait::async_trait]
+pub trait FeatureSource: Send + Sync {
+    async fn rows(&self, request: &FeatureRequest) -> Result<FeatureRows>;
+}
+
+#[async_trait::async_trait]
+impl<S: FeatureStore> FeatureSource for S {
+    async fn rows(&self, request: &FeatureRequest) -> Result<FeatureRows> {
+        Ok(self.feature_rows(request).await?)
+    }
+}
+
+/// The store until the SQLite adapter (#69) is wired: it has no rows, so every
+/// Match falls back to the anchor with "missing inputs".
+pub struct NoFeatureStore;
+
+#[derive(Debug, thiserror::Error)]
+#[error("no feature store is configured")]
+pub struct NotConfigured;
+
+#[async_trait::async_trait]
+impl FeatureStore for NoFeatureStore {
+    type Error = NotConfigured;
+
+    async fn feature_rows(&self, _: &FeatureRequest) -> Result<FeatureRows, NotConfigured> {
+        Err(NotConfigured)
+    }
+}
+
+/// A bot's forecaster: its variant, and its models or why they did not load.
+pub struct LiveForecaster {
+    variant: Variant,
+    /// Event tier of the Leagues' Matches (`s`, `a`, `b`, `c`): the Match list
+    /// does not carry it.
+    tier: String,
+    models: std::result::Result<Vec<Forecaster>, Fallback>,
+    /// `variant/<model identities>`, recorded in the dossier.
+    pub identity: String,
+}
+
+/// One forecast: the forecaster's probability for team A, or why there is none.
+pub type Forecast = std::result::Result<f64, Fallback>;
+
+/// What a bot decides one Match from.
+pub struct Outcome {
+    /// The probability the pick uses: the forecaster's, or the anchor's.
+    pub live: Live,
+    /// Why the anchor decided, when it did.
+    pub fallback: Option<Fallback>,
+}
+
+const MAX_DETAIL: usize = 300;
+
+fn shorten(text: &str) -> String {
+    match text.char_indices().nth(MAX_DETAIL) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_owned(),
+    }
+}
+
+fn logit(p: f64) -> f64 {
+    (p / (1.0 - p)).ln()
+}
+
+impl LiveForecaster {
+    /// Reads the variant's model files (`<dir>/lgbm-ext.json`, `<dir>/logreg-ext.json`).
+    /// A model that does not load is not a start-up error: the bot then
+    /// decides every Match from the anchor and says why.
+    pub fn load(variant: Variant, dir: &Path, tier: &str) -> Self {
+        let models: std::result::Result<Vec<_>, _> = variant
+            .models()
+            .iter()
+            .map(|name| {
+                Forecaster::load(&dir.join(format!("{name}.json"))).map_err(|e| {
+                    let detail = e.message.clone();
+                    match e.problem {
+                        LoadProblem::NoModelFile => Fallback::NoModelFile(detail),
+                        LoadProblem::FeatureOrder => Fallback::FeatureOrder(detail),
+                        LoadProblem::Invalid => Fallback::InvalidModel(detail),
+                    }
+                })
+            })
+            .collect();
+        if let Err(why) = &models {
+            tracing::warn!(variant = variant.label(), reason = %why, "forecaster model not loaded; the anchor will decide");
+        }
+        let identity = match &models {
+            Ok(models) => format!(
+                "{}/{}",
+                variant.label(),
+                models
+                    .iter()
+                    .map(Forecaster::identity)
+                    .collect::<Vec<_>>()
+                    .join("+")
+            ),
+            Err(_) => format!("{}/unavailable", variant.label()),
+        };
+        Self {
+            variant,
+            tier: tier.to_owned(),
+            models,
+            identity,
+        }
+    }
+
+    pub fn variant(&self) -> Variant {
+        self.variant
+    }
+
+    /// The model's version: its training cutoff (each model's, if they differ).
+    pub fn version(&self) -> Option<String> {
+        let models = self.models.as_ref().ok()?;
+        let mut dates: Vec<String> = models
+            .iter()
+            .map(|m| m.cutoff().format("%Y-%m-%d").to_string())
+            .collect();
+        dates.dedup();
+        Some(dates.join(" / "))
+    }
+
+    /// What the Rationale names: the variant and its version.
+    pub fn label(&self) -> String {
+        let name = match self.variant {
+            Variant::Ensemble => format!("ensemble ({LGBM} + {LOGREG})"),
+            v => v.label().to_owned(),
+        };
+        match self.version() {
+            Some(version) => format!("{name} {version}"),
+            None => name,
+        }
+    }
+
+    /// P(team A wins) for a request, from rows the store gives for it. Pure:
+    /// the feature computation reads only rows observed strictly before the
+    /// request's cutoff.
+    pub fn forecast_rows(&self, request: &FeatureRequest, rows: &FeatureRows) -> Forecast {
+        let models = self.models.as_ref().map_err(Clone::clone)?;
+        for team in &request.teams {
+            let known = rows
+                .results
+                .iter()
+                .any(|r| r.finished_at < request.cutoff && r.teams.contains(team));
+            if !known {
+                return Err(Fallback::MissingInputs(format!(
+                    "the feature store has no finished Match of {team} before the cutoff"
+                )));
+            }
+        }
+        let mut ps = Vec::with_capacity(models.len());
+        for model in models {
+            let row = match model.name() {
+                LGBM => p3_all(request, rows),
+                _ => p3_rw(request, rows),
+            };
+            if model.name() == LOGREG
+                && let Some(i) = row.iter().position(|x| !x.is_finite())
+            {
+                return Err(Fallback::MissingInputs(format!(
+                    "feature {} has no value",
+                    model.features()[i].name
+                )));
+            }
+            let p = model
+                .predict(&row)
+                .map_err(|e| Fallback::MissingInputs(e.to_string()))?;
+            ps.push(p.symmetric);
+        }
+        Ok(match ps.as_slice() {
+            [p] => *p,
+            many => {
+                let z = many.iter().map(|&p| logit(p)).sum::<f64>() / many.len() as f64;
+                1.0 / (1.0 + (-z).exp())
+            }
+        })
+    }
+
+    /// [`Self::forecast_rows`] with the rows the store gives.
+    pub async fn forecast(&self, store: &dyn FeatureSource, request: &FeatureRequest) -> Forecast {
+        if let Err(why) = &self.models {
+            return Err(why.clone());
+        }
+        match store.rows(request).await {
+            Ok(rows) => self.forecast_rows(request, &rows),
+            Err(e) => Err(Fallback::MissingInputs(format!("feature store: {e}"))),
+        }
+    }
+
+    /// The request for a live Match at `cutoff` (the decision instant).
+    pub fn request(&self, game: &Match, cutoff: Instant) -> FeatureRequest {
+        FeatureRequest {
+            match_id: Some(game.id),
+            cutoff: cutoff.timestamp_micros(),
+            teams: [team_key(&game.team_a.name), team_key(&game.team_b.name)],
+            format: game.format,
+            tier: Some(self.tier.clone()),
+        }
+    }
+
+    /// The forecaster's probability for a live Match. The live market quote,
+    /// when the Odds Source gave one, is the newest market observation.
+    pub async fn forecast_match(
+        &self,
+        store: &dyn FeatureSource,
+        game: &Match,
+        cutoff: Instant,
+        market: Option<&AsOf<f64>>,
+    ) -> Result<Forecast> {
+        if let Err(why) = &self.models {
+            return Ok(Err(why.clone()));
+        }
+        let request = self.request(game, cutoff);
+        let mut rows = match store.rows(&request).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                return Ok(Err(Fallback::MissingInputs(format!("feature store: {e}"))));
+            }
+        };
+        if let Some(quote) = market {
+            rows.market.push(Observation {
+                observed_at: quote.observed_at().timestamp_micros(),
+                value: *quote.at(cutoff)?,
+            });
+        }
+        Ok(self.forecast_rows(&request, &rows))
+    }
+
+    /// The Pick'em hook (#74): P(`teams[0]` beats `teams[1]`) in `format` as of
+    /// `cutoff`, for a pairing that may never be scheduled. Team names are
+    /// matched by their key.
+    pub async fn pairwise(
+        &self,
+        store: &dyn FeatureSource,
+        teams: [&str; 2],
+        format: Format,
+        cutoff: Instant,
+    ) -> Forecast {
+        let request = FeatureRequest {
+            match_id: None,
+            cutoff: cutoff.timestamp_micros(),
+            teams: teams.map(team_key),
+            format,
+            tier: Some(self.tier.clone()),
+        };
+        self.forecast(store, &request).await
+    }
+
+    /// The probability a live bot decides `view`'s Match from: the
+    /// forecaster's, or the anchor's with the reason.
+    pub async fn live(&self, store: &dyn FeatureSource, view: &MatchView) -> Result<Outcome> {
+        let forecast = self
+            .forecast_match(store, &view.game, view.cutoff, view.market.as_ref())
+            .await?;
+        Ok(match forecast {
+            Ok(p) => Outcome {
+                live: Live {
+                    probability: Some(p),
+                    available: true,
+                    reason: None,
+                },
+                fallback: None,
+            },
+            Err(why) => Outcome {
+                live: Live {
+                    probability: view.anchor()?,
+                    available: false,
+                    reason: Some(why.to_string()),
+                },
+                fallback: Some(why),
+            },
+        })
+    }
+
+    /// The Prediction and its Rationale in the three interface languages: the
+    /// calibrated percentage with the model's name and version, or why the
+    /// anchor decided.
+    pub fn prediction(
+        &self,
+        view: &MatchView,
+        outcome: &Outcome,
+        tier: Tier,
+    ) -> Result<Option<Prediction>> {
+        let Some(p) = outcome.live.probability else {
+            return Ok(None);
+        };
+        let a = p >= 0.5;
+        let (team, p_win) = if a {
+            (&view.game.team_a, p)
+        } else {
+            (&view.game.team_b, 1.0 - p)
+        };
+        let name = &team.name;
+        let percent = format!("{:.1}%", p_win * 100.0);
+        let percent_comma = percent.replace('.', ",");
+        let label = self.label();
+        let summary = match &outcome.fallback {
+            None => json!({
+                "en": format!("Calibrated forecaster {label} (trained on Matches finished before that date): {name} wins with {percent}."),
+                "ru": format!("Калиброванный прогноз {label} (обучен на Матчах, завершённых до этой даты): {name} побеждает с вероятностью {percent_comma}."),
+                "uk": format!("Калібрований прогноз {label} (навчений на Матчах, завершених до цієї дати): {name} перемагає з імовірністю {percent_comma}."),
+            }),
+            Some(why) => {
+                let [en, ru, uk] = why.localized();
+                let detail = shorten(why.detail());
+                json!({
+                    "en": format!("No forecast from {label} ({en}: {detail}): the anchor decided, {name} {percent}."),
+                    "ru": format!("Нет прогноза {label} ({ru}): решила базовая оценка, {name} {percent_comma}."),
+                    "uk": format!("Немає прогнозу {label} ({uk}): вирішила базова оцінка, {name} {percent_comma}."),
+                })
+            }
+        };
+        Ok(Some(Prediction {
+            team_id: team.id,
+            rationale: json!({
+                "summary": summary,
+                "p_win": p_win,
+                "override_market": view.market()?.is_some_and(|m| (m >= 0.5) != a),
+                "preliminary": tier == Tier::Draft,
+                "factors": [],
+            }),
+        }))
+    }
+}
+
+/// The DP catch-up's probability from the forecaster (#73's port): a
+/// forecast is `Calibrated`; the anchor in its place is `RawAnchor`, which
+/// the DP refuses unless the bot allows it.
+pub struct ForecasterInput<'a> {
+    pub forecaster: &'a LiveForecaster,
+    pub store: &'a dyn FeatureSource,
+    pub odds: &'a dyn OddsSource,
+    pub signal: &'a dyn SignalEstimator,
+    pub clock: &'a dyn Clock,
+}
+
+#[async_trait::async_trait]
+impl ProbabilityInput for ForecasterInput<'_> {
+    async fn input(&self, game: &Match, now: Instant) -> Result<Option<Input>> {
+        let (now, market) = self
+            .odds
+            .live_quote(game, now, Tier::Draft, self.clock)
+            .await?;
+        let signal = self.signal.signal(game, now).await?;
+        let view = MatchView::live(game.clone(), now, signal, market);
+        let outcome = self.forecaster.live(self.store, &view).await?;
+        Ok(input(&outcome.live, view.anchor()?))
+    }
+}
+
+/// The DP's input for a probability a live bot decided from.
+pub(crate) fn input(live: &Live, anchor: Option<f64>) -> Option<Input> {
+    Some(Input {
+        p: live.probability?,
+        anchor,
+        calibration: if live.available {
+            Calibration::Calibrated
+        } else {
+            Calibration::RawAnchor
+        },
+    })
+}

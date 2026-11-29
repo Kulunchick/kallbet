@@ -9,12 +9,26 @@ impl Sidecar {
     /// clock; tests: their fake).
     pub async fn from_config(config: Config, secret: String, clock: Arc<dyn Clock>) -> Result<Self> {
         let mut promotions = std::collections::HashMap::new();
+        let mut forecasters = std::collections::HashMap::new();
         for bot in &config.bots {
-            if let Policy::Promoted { name, report } = &bot.policy {
-                promotions.insert(
-                    bot.bot_key.clone(),
-                    crate::promotion::Promotion::load(name, report)?,
-                );
+            match &bot.policy {
+                Policy::Promoted { name, report } => {
+                    promotions.insert(
+                        bot.bot_key.clone(),
+                        crate::promotion::Promotion::load(name, report)?,
+                    );
+                }
+                Policy::Forecaster {
+                    variant,
+                    models,
+                    event_tier,
+                } => {
+                    forecasters.insert(
+                        bot.bot_key.clone(),
+                        crate::forecaster::live::LiveForecaster::load(*variant, models, event_tier),
+                    );
+                }
+                _ => {}
             }
         }
         let catch_ups: std::collections::HashMap<_, _> =
@@ -47,6 +61,7 @@ impl Sidecar {
         };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
         sidecar.promotions = promotions;
+        sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;
         Ok(sidecar)
     }
@@ -55,7 +70,10 @@ pub(crate) struct ConfiguredPolicy;
 impl DecisionPolicy for ConfiguredPolicy {
     fn wants_adjustment(&self, bot: &BotProfile) -> bool {
         match bot.policy {
-            Policy::VrsOnly | Policy::MarketOnly | Policy::Promoted { .. } => false,
+            Policy::VrsOnly
+            | Policy::MarketOnly
+            | Policy::Promoted { .. }
+            | Policy::Forecaster { .. } => false,
             Policy::HybridAnchored => adapters::debate::HybridAnchored.wants_adjustment(bot),
         }
     }
@@ -68,6 +86,7 @@ impl DecisionPolicy for ConfiguredPolicy {
     ) -> Result<Option<Prediction>> {
         match bot.policy {
             Policy::Promoted { .. } => Err("missing configured promotion".into()),
+            Policy::Forecaster { .. } => Err("missing configured forecaster".into()),
             Policy::VrsOnly => VrsOnly.decide(bot, d, tier, adjustment),
             Policy::MarketOnly => adapters::odds::MarketOnly.decide(bot, d, tier, adjustment),
             Policy::HybridAnchored => {
