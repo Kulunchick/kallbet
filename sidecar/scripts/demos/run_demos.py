@@ -75,8 +75,20 @@ def main():
                 open(idf, "w").write(did + "\n")
                 rar = os.path.join(wdir, "demos", f"{did}.bin")
                 t0 = time.time()
-                p = subprocess.run([a.collector, "hltv-collect", "--demo-ids", idf, "--out", wdir, "--min-interval-secs", "6",
-                                    "--ios-version", a.ios_version, "--max-requests", "4"], capture_output=True, text=True)
+                waited = 0
+                while True:
+                    p = subprocess.run([a.collector, "hltv-collect", "--demo-ids", idf, "--out", wdir, "--min-interval-secs", "6",
+                                        "--ios-version", a.ios_version, "--max-requests", "4"], capture_output=True, text=True)
+                    txt = (p.stdout + p.stderr).lower()
+                    blocked = "STOPPED" in p.stdout or os.path.exists(os.path.join(wdir, "stop.json"))
+                    transport = p.returncode != 0 and not blocked and any(k in txt for k in ("transport error", "dns", "connect", "timed out"))
+                    if not transport or waited >= 1800 or state["stop"]:
+                        break
+                    # network trouble is not a block: pause with backoff (up to 30 min), then retry the same demo
+                    shutil.rmtree(os.path.join(wdir, "demos"), ignore_errors=True)
+                    delay = min(30 * 2 ** min(waited // 30, 4), 300)
+                    time.sleep(delay)
+                    waited += delay
                 dl_s = time.time() - t0
                 if "STOPPED" in p.stdout or os.path.exists(os.path.join(wdir, "stop.json")):
                     with lock:
