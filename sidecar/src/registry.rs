@@ -17,6 +17,8 @@ impl Sidecar {
                 );
             }
         }
+        let catch_ups: std::collections::HashMap<_, _> =
+            config.catch_up.clone().into_iter().collect();
         let audit = Audit::open(&config.audit_file).await?;
         let signal = Arc::new(
             adapters::vrs_files::WatchedStandings::load(&config.vrs_files, &audit, clock.clone())
@@ -45,6 +47,7 @@ impl Sidecar {
         };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
         sidecar.promotions = promotions;
+        sidecar.catch_ups = catch_ups;
         Ok(sidecar)
     }
 }

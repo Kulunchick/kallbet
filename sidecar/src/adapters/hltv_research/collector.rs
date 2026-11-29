@@ -15,10 +15,9 @@
 
 use super::{
     archive::{HltvArchiveManifest, HltvMatchRecord, ManifestMatchEntry, StopRecord},
-    parse::{ParseError, is_cloudflare_challenge, parse_match_page},
+    parse::{ParseError, parse_match_page},
 };
 use crate::{Clock, Instant};
-use async_trait::async_trait;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,49 +30,18 @@ use std::{
 use tokio::{sync::watch, task::JoinSet};
 use tracing::{info, warn};
 
-/// Default daily UTC HTTP request cap authorized by the operator.
-pub const DEFAULT_DAILY_BUDGET: u32 = 400;
-/// Default spacing between HLTV requests per connection.
-pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 9;
-/// Minimum allowed per-connection spacing for non-loopback HLTV requests.
-pub const REMOTE_MIN_INTERVAL_SECS: u64 = 4;
-/// Default number of concurrent worker connections.
-pub const DEFAULT_CONCURRENCY: usize = 1;
-
-/// Builds the operator's iOS-app User-Agent string:
-/// `hltv/2.13.2 (org.hltv; build:1; iOS <major>.<minor>.<patch>) Alamofire/4.9.1`
-/// where `major` is in `14..=17` and `minor`/`patch` are each in `0..=9`.
-pub fn ios_user_agent(major: u8, minor: u8, patch: u8) -> Result<String, String> {
-    if !(14..=17).contains(&major) {
-        return Err(format!("iOS major version {major} must be in 14..=17"));
-    }
-    if minor > 9 || patch > 9 {
-        return Err(format!(
-            "iOS minor ({minor}) and patch ({patch}) must be in 0..=9"
-        ));
-    }
-    Ok(format!(
-        "hltv/2.13.2 (org.hltv; build:1; iOS {major}.{minor}.{patch}) Alamofire/4.9.1"
-    ))
-}
+// Transport, User-Agent, path policy, stop rule, budget and pacing live in the
+// shared `hltv-client` crate (ticket #68); the research collector keeps its
+// on-disk cache, manifest ledger and batch orchestration on top of them.
+pub use hltv_client::{
+    DEFAULT_CONCURRENCY, DEFAULT_DAILY_BUDGET, DEFAULT_MIN_INTERVAL_SECS, HltvHttp as ResearchHttp,
+    HttpResponse, Pause, REMOTE_MIN_INTERVAL_SECS, ReqwestHttp, TokioPause, ios_user_agent,
+};
+use hltv_client::{DailyBudget, PathPolicy, TransportError, stop_reason, utc_day, wait_before_next};
 
 /// Validates that a URL targets only `/matches/...` and never `/stats/...`.
 pub fn validate_matches_url(url: &str) -> Result<(), CollectorError> {
-    let after_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .ok_or_else(|| CollectorError::DisallowedPath(format!("missing scheme in {url:?}")))?;
-    let path = match after_scheme.find('/') {
-        Some(idx) => &after_scheme[idx..],
-        None => "/",
-    };
-    let path_only = path.split(['?', '#']).next().unwrap_or(path);
-    if !path_only.starts_with("/matches/") || path_only.contains("/stats/") {
-        return Err(CollectorError::DisallowedPath(format!(
-            "only /matches/* paths are permitted; refused {url:?}"
-        )));
-    }
-    Ok(())
+    hltv_client::validate_url(url, PathPolicy::MatchesOnly).map_err(CollectorError::DisallowedPath)
 }
 
 /// Resolves a redirect `Location` header relative to `origin_url` and enforces
@@ -82,28 +50,8 @@ pub fn resolve_same_origin_matches_redirect(
     origin_url: &str,
     location: &str,
 ) -> Result<String, CollectorError> {
-    let (scheme, rest) = origin_url
-        .split_once("://")
-        .ok_or_else(|| CollectorError::DisallowedPath(format!("bad origin {origin_url:?}")))?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    let resolved = if location.starts_with("http://") || location.starts_with("https://") {
-        let (loc_scheme, loc_rest) = location.split_once("://").unwrap();
-        let loc_host = loc_rest.split('/').next().unwrap_or("");
-        if !loc_scheme.eq_ignore_ascii_case(scheme) || !loc_host.eq_ignore_ascii_case(host_port) {
-            return Err(CollectorError::DisallowedPath(format!(
-                "refused cross-origin redirect to {location:?}"
-            )));
-        }
-        location.to_string()
-    } else if location.starts_with('/') {
-        format!("{scheme}://{host_port}{location}")
-    } else {
-        return Err(CollectorError::DisallowedPath(format!(
-            "refused relative redirect {location:?}"
-        )));
-    };
-    validate_matches_url(&resolved)?;
-    Ok(resolved)
+    hltv_client::resolve_same_origin_redirect(origin_url, location, PathPolicy::MatchesOnly)
+        .map_err(CollectorError::DisallowedPath)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,14 +85,6 @@ impl CollectorConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub cf_mitigated: Option<String>,
-    pub location: Option<String>,
-    pub body: String,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum CollectorError {
     #[error("collector stopped after HTTP {status}: {reason}")]
@@ -171,84 +111,9 @@ pub enum CollectorError {
     Io(#[from] std::io::Error),
 }
 
-#[async_trait]
-pub trait ResearchHttp: Send + Sync {
-    async fn get(&self, url: &str, user_agent: &str) -> Result<HttpResponse, CollectorError>;
-}
-
-#[async_trait]
-pub trait Pause: Send + Sync {
-    async fn sleep(&self, duration: Duration);
-}
-
-pub struct TokioPause;
-
-#[async_trait]
-impl Pause for TokioPause {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
-
-/// Plain `reqwest` transport used ONLY against local stand-in servers in tests.
-/// Remote HLTV requests require the optional `hltv-impersonate` feature (`wreq`).
-/// Disables automatic redirects so the collector counts every HTTP hop and enforces
-/// `/matches/*` on redirect targets.
-pub struct ReqwestHttp {
-    client: reqwest::Client,
-}
-
-impl ReqwestHttp {
-    pub fn new() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("build reqwest client");
-        Self { client }
-    }
-}
-
-impl Default for ReqwestHttp {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl ResearchHttp for ReqwestHttp {
-    async fn get(&self, url: &str, user_agent: &str) -> Result<HttpResponse, CollectorError> {
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, user_agent)
-            .header(reqwest::header::ACCEPT, "*/*")
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US;q=1.0")
-            .send()
-            .await
-            .map_err(|e| CollectorError::Transport(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let cf_mitigated = resp
-            .headers()
-            .get("cf-mitigated")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let location = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| CollectorError::Transport(e.to_string()))?;
-        Ok(HttpResponse {
-            status,
-            cf_mitigated,
-            location,
-            body,
-        })
+impl From<TransportError> for CollectorError {
+    fn from(e: TransportError) -> Self {
+        CollectorError::Transport(e.0)
     }
 }
 
@@ -318,7 +183,7 @@ impl HltvCollector {
     }
 
     fn utc_day(&self) -> String {
-        self.clock.now().format("%Y-%m-%d").to_string()
+        utc_day(self.clock.now())
     }
 
     fn user_agent(&self) -> Result<String, CollectorError> {
@@ -334,7 +199,10 @@ impl HltvCollector {
     fn charge_one_request(&mut self) -> Result<(), CollectorError> {
         let day = self.utc_day();
         let spent = self.manifest.daily_requests.get(&day).copied().unwrap_or(0);
-        if spent >= self.config.daily_budget {
+        let budget = DailyBudget {
+            limit: self.config.daily_budget,
+        };
+        if !budget.has_room(spent) {
             return Err(CollectorError::BudgetExhausted {
                 day,
                 spent,
@@ -348,11 +216,10 @@ impl HltvCollector {
     }
 
     async fn wait_rate_limit(&mut self) {
-        if let Some(prev) = self.last_request {
-            let elapsed = (self.clock.now() - prev).to_std().unwrap_or(Duration::ZERO);
-            if elapsed < self.config.min_interval {
-                self.pause.sleep(self.config.min_interval - elapsed).await;
-            }
+        if let Some(wait) =
+            wait_before_next(self.last_request, self.clock.now(), self.config.min_interval)
+        {
+            self.pause.sleep(wait).await;
         }
     }
 
@@ -369,23 +236,13 @@ impl HltvCollector {
         self.last_request = Some(self.clock.now());
         let resp = self.http.get(url, ua).await?;
 
-        if is_cloudflare_challenge(resp.status, resp.cf_mitigated.as_deref(), &resp.body) {
+        if let Some(reason) = stop_reason(&resp) {
             self.stopped = true;
             let blocked_dir = self.config.out_dir.join("blocked");
             std::fs::create_dir_all(&blocked_dir)?;
             let blocked_rel = format!("blocked/hltv-match-{match_id}-blocked.html");
             let blocked_path = self.config.out_dir.join(&blocked_rel);
             std::fs::write(&blocked_path, resp.body.as_bytes())?;
-            // Also keep top-level copy path compatibility if caller checks it? No, keep clean in blocked/
-            let reason = if let Some(cf) = &resp.cf_mitigated {
-                format!("cf-mitigated={cf}")
-            } else if resp.status == 429 {
-                "rate limited (429)".to_string()
-            } else if resp.status == 403 {
-                "forbidden (403)".to_string()
-            } else {
-                "Cloudflare challenge body".to_string()
-            };
             let stop = StopRecord {
                 at: self.clock.now(),
                 match_id,
@@ -701,9 +558,12 @@ fn check_budget_available(
     {
         return false;
     }
-    let day = clock.now().format("%Y-%m-%d").to_string();
+    let day = utc_day(clock.now());
     let spent = state.manifest.daily_requests.get(&day).copied().unwrap_or(0);
-    spent < daily_budget
+    DailyBudget {
+        limit: daily_budget,
+    }
+    .has_room(spent)
 }
 
 fn reserve_one_request(
@@ -722,7 +582,7 @@ fn reserve_one_request(
         return Ok(ReserveOutcome::BudgetExhausted);
     }
     let now = clock.now();
-    let day = now.format("%Y-%m-%d").to_string();
+    let day = utc_day(now);
     let spent = state.manifest.daily_requests.get(&day).copied().unwrap_or(0);
     state.manifest.daily_requests.insert(day, spent + 1);
     state.manifest.updated_at = Some(now);
@@ -750,15 +610,7 @@ fn trigger_global_stop(
     let blocked_path = out_dir.join(&blocked_rel);
     std::fs::write(&blocked_path, resp.body.as_bytes())?;
 
-    let reason = if let Some(cf) = &resp.cf_mitigated {
-        format!("cf-mitigated={cf}")
-    } else if resp.status == 429 {
-        "rate limited (429)".to_string()
-    } else if resp.status == 403 {
-        "forbidden (403)".to_string()
-    } else {
-        "Cloudflare challenge body".to_string()
-    };
+    let reason = stop_reason(resp).unwrap_or_else(|| "Cloudflare challenge body".to_string());
 
     let now = clock.now();
     let stop = StopRecord {
@@ -956,20 +808,18 @@ async fn run_batch_worker(
             }
 
             // Per-connection rate limit (cancellable by global stop).
-            if let Some(prev) = conn_last_request {
-                let elapsed = (clock.now() - prev).to_std().unwrap_or(Duration::ZERO);
-                if elapsed < config.min_interval {
-                    let wait = config.min_interval - elapsed;
-                    tokio::select! {
-                        biased;
-                        _ = wait_cancelled(&mut cancel_rx) => {
-                            stop_worker = true;
-                        }
-                        _ = pause.sleep(wait) => {}
+            if let Some(wait) =
+                wait_before_next(conn_last_request, clock.now(), config.min_interval)
+            {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        stop_worker = true;
                     }
-                    if stop_worker {
-                        break;
-                    }
+                    _ = pause.sleep(wait) => {}
+                }
+                if stop_worker {
+                    break;
                 }
             }
 
@@ -1007,13 +857,13 @@ async fn run_batch_worker(
             let resp = match resp_res {
                 Ok(r) => r,
                 Err(err) => {
-                    record_fatal(&shared, &cancel_tx, err);
+                    record_fatal(&shared, &cancel_tx, err.into());
                     stop_worker = true;
                     break;
                 }
             };
 
-            if is_cloudflare_challenge(resp.status, resp.cf_mitigated.as_deref(), &resp.body) {
+            if stop_reason(&resp).is_some() {
                 if let Err(io_err) = trigger_global_stop(
                     &shared,
                     &cancel_tx,

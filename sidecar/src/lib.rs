@@ -39,6 +39,8 @@ impl<T> AsOf<T> {
 
 pub mod model;
 pub use model::*;
+pub mod catchup;
+mod catchup_live;
 pub mod config;
 pub mod vrs;
 pub mod team_names;
@@ -50,6 +52,7 @@ pub mod audit;
 pub use audit::*;
 mod scheduler;
 pub use scheduler::*;
+pub mod forecaster;
 pub mod forecaster_features;
 pub mod promotion;
 mod registry;

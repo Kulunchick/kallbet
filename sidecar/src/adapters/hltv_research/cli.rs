@@ -14,9 +14,10 @@
 
 use super::collector::{
     CollectorConfig, DEFAULT_CONCURRENCY, DEFAULT_DAILY_BUDGET, DEFAULT_MIN_INTERVAL_SECS,
-    HltvCollector, REMOTE_MIN_INTERVAL_SECS, ReqwestHttp, ResearchHttp, TokioPause, UaMode,
+    HltvCollector, REMOTE_MIN_INTERVAL_SECS, ResearchHttp, TokioPause, UaMode,
     discover_archive_targets,
 };
+use hltv_client::{IosVersion, is_loopback_url};
 use crate::{Clock, Result, adapters::baseline::SystemClock};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -43,11 +44,8 @@ pub struct Options {
 }
 
 fn parse_ios_version(raw: &str) -> Result<(u8, u8, u8)> {
-    let parts: Vec<&str> = raw.split('.').collect();
-    if parts.len() != 3 {
-        return Err(format!("invalid --ios-version {raw:?}; expected MAJOR.MINOR.PATCH").into());
-    }
-    Ok((parts[0].parse()?, parts[1].parse()?, parts[2].parse()?))
+    let v = IosVersion::parse(raw).map_err(|e| format!("--ios-version: {e}"))?;
+    Ok((v.major, v.minor, v.patch))
 }
 
 /// Picks one iOS version per run from the allowed pattern (major 14..=17,
@@ -62,10 +60,8 @@ fn random_ios_version_for_run(clock: &dyn Clock) -> (u8, u8, u8) {
             (now.timestamp() as u64).wrapping_mul(1_000_000_000)
                 ^ u64::from(now.timestamp_subsec_nanos())
         });
-    let major = 14 + (seed % 4) as u8;
-    let minor = ((seed / 7) % 10) as u8;
-    let patch = ((seed / 71) % 10) as u8;
-    (major, minor, patch)
+    let v = IosVersion::from_seed(seed);
+    (v.major, v.minor, v.patch)
 }
 
 pub fn parse(args: &[String]) -> Result<Options> {
@@ -153,31 +149,10 @@ pub fn parse_with_clock(args: &[String], clock: &dyn Clock) -> Result<Options> {
     })
 }
 
-fn is_loopback_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
-}
-
+/// Plain transport for a loopback stand-in, the impersonating one otherwise
+/// (a build without `hltv-impersonate` refuses remote HLTV).
 fn build_transport(url: &str, ios_major: u8) -> Result<Arc<dyn ResearchHttp>> {
-    if is_loopback_url(url) {
-        return Ok(Arc::new(ReqwestHttp::new()));
-    }
-    #[cfg(feature = "hltv-impersonate")]
-    {
-        return Ok(Arc::new(super::impersonate::WreqIosHttp::for_ios_major(
-            ios_major,
-        )?));
-    }
-    #[cfg(not(feature = "hltv-impersonate"))]
-    {
-        let _ = ios_major;
-        Err("remote HLTV collection requires building kallbet-ai with `--features hltv-impersonate` \
-             (kept out of the default build so the production image stays unchanged)"
-            .into())
-    }
+    Ok(hltv_client::build_transport(url, ios_major)?)
 }
 
 pub async fn run(args: &[String]) -> Result<String> {

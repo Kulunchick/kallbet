@@ -11,6 +11,78 @@ Two ways to run it, with the same binary and the same configuration file format:
 
 Plain `docker compose up -d` does not start the sidecar: the existing `kallbet` + `chrome` stack is unchanged.
 
+## Forecaster models (#65)
+
+`kallbet_ai::forecaster` loads the research forecasters `lgbm-ext` (LightGBM on
+`p3_all`) and `logreg-ext` (logreg on `p3_rw`) and evaluates them in Rust, with
+no LightGBM or Python runtime. Nothing uses it live yet: the `forecaster`
+promotion option, the Rationale and the anchor fallback are #72, and the live
+features are #70. The default profile is unchanged.
+
+A model is a metadata JSON with:
+
+- `version` (1), `name`, and `cutoff`: only Matches whose result was known
+  strictly before it trained the model;
+- `features` and `antisymmetric`: the column order and which columns negate
+  when the teams swap. `Forecaster::load` refuses a model whose order or flags
+  differ from `forecaster/features.rs`, the order the live features emit;
+- `training_rows` and `data_sha256`: SHA-256 over the feature names, Match
+  ids, features (little-endian f64) and labels of the training rows;
+- logreg: `intercept`, `coefficients`, `means`, `scales`; LightGBM: `booster`
+  (a file name in the same directory) and `booster_sha256`, checked at load;
+- `params` and `source` (research revision, archive, library versions) for
+  the record.
+
+`predict(row)` takes a row in `features()` order and returns both orientations
+and the symmetric `(f(x) + 1 - f(swap x)) / 2`, clipped to `[1e-6, 1 - 1e-6]`.
+For LightGBM, NaN is a missing value: each split routes it by its missing type
+(`None`: read as 0, `Zero`, `NaN`), and any |x| <= 1e-35 reads as 0, as
+LightGBM's dense-row reader does. Routing follows `Tree::NumericalDecision`
+and `Tree::CategoricalDecision` of the
+[LightGBM tree](https://github.com/microsoft/LightGBM/blob/v4.6.0/include/LightGBM/tree.h);
+the exported models have no categorical splits, so only unit tests cover those.
+Logreg needs the research features' fills and refuses non-finite values.
+
+Export from a checkout of `Kulunchick/ml-forecaster` with its Python
+environment (LightGBM 4.7.0, scikit-learn 1.9.1). The archive is read-only;
+keep `KBML_CACHE` and `--out` outside it.
+
+```sh
+python sidecar/scripts/export_forecaster.py --research /path/to/checkout/research/ml --cutoff 2026-11-01T00:00:00Z --out sidecar/tests/fixtures/forecaster
+cargo test -p kallbet-ai --test forecaster -- --nocapture
+```
+
+The committed fixture (`sidecar/tests/fixtures/forecaster`) is that export.
+`parity.json` holds 200 in-scope Matches sampled across the training history
+for both models, plus 40 LightGBM rows with cells set to NaN, 0, ±1e-40 and
+1e-36, each with Python's forward, reverse and symmetric probabilities. The
+test asserts all three within `1e-6` on every row. The rows check inference,
+so overlap with the training set is intended.
+
+### Live inputs still missing
+
+The market and Valve feeds provide the anchor inputs, and PandaScore supplies
+format and tier. Both models also need cross-Event results history (series Elo,
+form, head-to-head, rest), HLTV match records (at least played maps, for map
+Elo and map pool) and weekly HLTV rankings. `lgbm-ext` also reads match-page
+context: rank badges, rosters, player stats, vetoes and side scores. Until #70
+computes these as of the Match cutoff, the live bot keeps the anchor.
+
+### Feature store design
+
+- A collector-fed SQLite store in the sidecar database (#69): finished Matches
+  of all tiers from PandaScore, HLTV match records and pre-Match pages, and
+  dated HLTV ranking editions. Every row keeps its source ids, a payload digest,
+  `fetched_at` and `finished_at`; collectors upsert idempotently in
+  transactions and keep cursors, so an interrupted batch resumes.
+- Corrections are new observations with their own availability time, never
+  edits. Backfilled rows without a trustworthy availability time carry their
+  first observation time.
+- Feature computation reads one snapshot and only rows finished strictly
+  before the Match cutoff (AsOf), emits the columns in `forecaster/features.rs`
+  order, and the retrain job (#71) trains on the same canonical ids, so a
+  model's `data_sha256` names exactly the rows it saw.
+
 ## 1. Secret and Invite Links (both ways)
 
 1. **Generate the shared secret** once and keep it out of git:
@@ -125,3 +197,4 @@ Each prints a URL; open it in any browser, sign in, paste the code back if asked
 - **Upgrade.** `deploy.sh` (with the sidecar switch) or `docker compose --profile sidecar up -d --build sidecar`. The volume keeps the audit file and the CLI sign-in. Migrations of the audit file only move forward.
 - **Stop for good.** `docker compose --profile sidecar stop sidecar`. The bots stay Members; kick them in the League if they should go.
 - **Backtest.** The retrospective benchmark is a subcommand (`kallbet-ai backtest`, ticket #31).
+- **HLTV collection (ticket #68).** Off unless `SIDECAR_HLTV_ENABLED=true` and the image was built with `KALLBET_AI_FEATURES=hltv-impersonate` ([`deploy.md`](deploy.md), "HLTV impersonation build"). The budget (`SIDECAR_HLTV_DAILY_BUDGET`, 400 requests per UTC day), connections (`SIDECAR_HLTV_CONCURRENCY`, 1) and spacing (`SIDECAR_HLTV_MIN_INTERVAL_SECONDS`, 9, at least 4) are in `sidecar.env`. The first 403, 429 or Cloudflare challenge stops every HLTV request until you clear it, also across restarts; `kallbet-ai health` turns unhealthy meanwhile. Optionally `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID` send a Telegram message when a stop opens and when it is cleared. `kallbet-ai hltv status` shows the stop and today's requests, `kallbet-ai hltv clear-stop --note "<why>"` clears it (in the container: `docker compose --profile sidecar exec sidecar kallbet-ai hltv ...`).
