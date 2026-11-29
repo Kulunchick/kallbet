@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::state::AppState;
 
+pub mod admin;
 pub mod auth;
 pub mod bot_auth;
 pub mod dev_login;
@@ -26,6 +27,7 @@ pub mod teams;
 
 pub fn router(config: &Config) -> Router<AppState> {
     let mut router = Router::new()
+        .merge(admin::router())
         .merge(auth::router())
         .merge(bot_auth::router())
         .merge(events::router())

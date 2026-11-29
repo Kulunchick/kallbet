@@ -33,6 +33,8 @@ impl Sidecar {
         }
         let catch_ups: std::collections::HashMap<_, _> =
             config.catch_up.clone().into_iter().collect();
+        let pickem_forecasts: std::collections::HashMap<_, _> =
+            config.pickem_forecast.clone().into_iter().collect();
         let audit = Audit::open(&config.audit_file).await?;
         let signal = Arc::new(
             adapters::vrs_files::WatchedStandings::load(&config.vrs_files, &audit, clock.clone())
@@ -59,10 +61,21 @@ impl Sidecar {
             )?,
             policy: Arc::new(ConfiguredPolicy),
         };
+        let hltv = adapters::hltv::HltvSettings::from_env()?;
+        let monitor = crate::monitoring::Monitor {
+            probe: Arc::new(crate::monitoring::health::SqliteProbe::new(audit.db.clone())),
+            budget: crate::monitoring::HltvBudget {
+                enabled: hltv.enabled,
+                daily_budget: hltv.daily_budget,
+            },
+            telegram: hltv.telegram.map(adapters::hltv::TelegramAlert::new),
+        };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
+        sidecar.monitor = Some(monitor);
         sidecar.promotions = promotions;
         sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;
+        sidecar.pickem_forecasts = pickem_forecasts;
         Ok(sidecar)
     }
 }

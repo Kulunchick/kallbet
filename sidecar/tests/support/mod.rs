@@ -89,6 +89,7 @@ impl PickemStep for Scripts {
         l: i64,
         n: Instant,
         _: &Audit,
+        _: Option<kallbet_ai::adapters::pickem::PickemForecast<'_>>,
     ) -> Result<Vec<StageFailure>> {
         self.stages.lock().unwrap().push((l, n));
         Ok(vec![])

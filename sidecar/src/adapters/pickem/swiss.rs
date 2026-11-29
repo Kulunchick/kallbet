@@ -84,194 +84,253 @@ fn pairing_tables() -> &'static PairingTables {
     })
 }
 
-pub(crate) fn solve_swiss(
-    stage_val: &Value,
-    ratings: &[AsOf<PairwiseProbability>],
-    cutoff: Instant,
-    simulations: usize,
-    rng: &mut dyn RandomSource,
-    avoid: Option<super::Avoid<'_>>,
-) -> Result<Option<Value>> {
-    let Some(teams_arr) = stage_val["teams"].as_array() else {
-        return Ok(None);
-    };
-    if teams_arr.len() != SWISS_TEAMS {
-        return Ok(None);
+/// A Swiss Stage as the simulator plays it: the teams in the Stage view's
+/// order, the anchor's map probabilities (they give the seed order when the
+/// view has none), the initial seed rank of each team, the opening Matches and
+/// the format of every (wins, losses) bucket.
+pub(crate) struct SwissSetup {
+    pub team_ids: [i64; SWISS_TEAMS],
+    pub map_prob: [[f64; SWISS_TEAMS]; SWISS_TEAMS],
+    initial_seed: [u8; SWISS_TEAMS],
+    round1: [(usize, usize, Format); 8],
+    /// Format by bucket `[wins][losses]` (rounds 2 to 5).
+    formats: [[Format; 3]; 3],
+}
+
+/// Series win probabilities for each format: `[format][a][b]` = P(a beats b).
+pub(crate) struct SeriesMatrix(pub [[[f64; SWISS_TEAMS]; SWISS_TEAMS]; 3]);
+
+pub(crate) fn format_index(format: Format) -> usize {
+    match format {
+        Format::Bo1 => 0,
+        Format::Bo3 => 1,
+        Format::Bo5 => 2,
     }
+}
 
-    let mut team_ids = [0_i64; SWISS_TEAMS];
-    for (idx, t) in teams_arr.iter().enumerate() {
-        team_ids[idx] = t["id"].as_i64().ok_or("invalid team id in Swiss stage")?;
-    }
-
-    let index_of = |id: i64| -> Option<usize> { team_ids.iter().position(|&tid| tid == id) };
-
-    let mut map_prob = [[0.5_f64; SWISS_TEAMS]; SWISS_TEAMS];
-    for (i, row) in map_prob.iter_mut().enumerate() {
-        row[i] = 0.0;
-    }
-    for rating in ratings {
-        let r = rating.at(cutoff)?;
-        if let (Some(a), Some(b)) = (index_of(r.first), index_of(r.second))
-            && a != b
-        {
-            let p = r.map.clamp(0.0, 1.0);
-            map_prob[a][b] = p;
-            map_prob[b][a] = 1.0 - p;
-        }
-    }
-
-    // Determine initial seeds 0..16 (0 = strongest seed).
-    let mut initial_seed = [0_u8; SWISS_TEAMS];
-    let explicit_seeds = stage_val["seeds"].as_array().and_then(|arr| {
-        if arr.len() != SWISS_TEAMS {
-            return None;
-        }
-        let mut order = Vec::with_capacity(SWISS_TEAMS);
-        let mut seen = 0_u16;
-        for v in arr {
-            let idx = index_of(v.as_i64()?)?;
-            if (seen & (1 << idx)) != 0 {
-                return None;
-            }
-            seen |= 1 << idx;
-            order.push(idx);
-        }
-        Some(order)
-    });
-
-    let seed_order: Vec<usize> = if let Some(order) = explicit_seeds {
-        order
-    } else {
-        let mut order: Vec<usize> = (0..SWISS_TEAMS).collect();
-        order.sort_by(|&a, &b| {
-            let sum_a: f64 = (0..SWISS_TEAMS)
-                .filter(|&j| j != a)
-                .map(|j| map_prob[a][j])
-                .sum();
-            let sum_b: f64 = (0..SWISS_TEAMS)
-                .filter(|&j| j != b)
-                .map(|j| map_prob[b][j])
-                .sum();
-            let qa = (sum_a * 1e12).round() as i64;
-            let qb = (sum_b * 1e12).round() as i64;
-            qb.cmp(&qa).then_with(|| team_ids[a].cmp(&team_ids[b]))
-        });
-        order
-    };
-    for (rank, &team_idx) in seed_order.iter().enumerate() {
-        initial_seed[team_idx] = rank as u8;
-    }
-
-    let stage_name = stage_val["stage"]["name"].as_str().unwrap_or("");
-    let explicit_all_bo3 = stage_val["all_bo3"].as_bool().unwrap_or(false);
-
-    // Parse Round 1 pairings and any bucket format hints from `groups`.
-    let mut r1_matches: Vec<(usize, usize, Format)> = Vec::new();
-    let mut bucket_formats: [[Option<Format>; 3]; 3] = [[None; 3]; 3];
-    if let Some(groups) = stage_val["groups"].as_array() {
-        for g in groups {
-            let wins = g["wins"].as_u64().unwrap_or(0) as usize;
-            let losses = g["losses"].as_u64().unwrap_or(0) as usize;
-            let Some(matches) = g["matches"].as_array() else {
-                continue;
-            };
-            for m in matches {
-                let fmt = parse_format(m["format"].as_str());
-                if wins < 3 && losses < 3 && fmt.is_some() {
-                    bucket_formats[wins][losses] = fmt;
-                }
-                if wins == 0 && losses == 0 {
-                    let ta = m["team_a"]["id"].as_i64().and_then(index_of);
-                    let tb = m["team_b"]["id"].as_i64().and_then(index_of);
-                    if let (Some(a), Some(b)) = (ta, tb)
-                        && a != b
-                    {
-                        r1_matches.push((a, b, fmt.unwrap_or(Format::Bo1)));
+impl SeriesMatrix {
+    /// Every format's series probability from map probabilities.
+    pub fn from_map(map_prob: &[[f64; SWISS_TEAMS]; SWISS_TEAMS]) -> Self {
+        let mut p = [[[0.0; SWISS_TEAMS]; SWISS_TEAMS]; 3];
+        for format in [Format::Bo1, Format::Bo3, Format::Bo5] {
+            for a in 0..SWISS_TEAMS {
+                for b in 0..SWISS_TEAMS {
+                    if a != b {
+                        p[format_index(format)][a][b] = series_win_prob(format, map_prob[a][b]);
                     }
                 }
             }
         }
+        Self(p)
     }
 
-    let valid_r1 = r1_matches.len() == SWISS_TEAMS / 2 && {
-        let mut mask = 0_u16;
-        for &(a, b, _) in &r1_matches {
-            mask |= (1 << a) | (1 << b);
+    fn get(&self, format: Format, a: usize, b: usize) -> f64 {
+        self.0[format_index(format)][a][b]
+    }
+}
+
+/// How a team finished a simulated Stage (`kbml.pickem_check`'s codes).
+pub(crate) const OUT_3_0: u8 = 0;
+pub(crate) const OUT_0_3: u8 = 1;
+pub(crate) const OUT_ADVANCE: u8 = 2;
+pub(crate) const OUT_OTHER: u8 = 3;
+
+const ROUND_BUCKETS: [&[(u8, u8)]; 4] = [
+    &[(1, 0), (0, 1)],
+    &[(2, 0), (1, 1), (0, 2)],
+    &[(2, 1), (1, 2)],
+    &[(2, 2)],
+];
+
+impl SwissSetup {
+    /// `None` when the view is not a 16-team Swiss Stage.
+    pub fn from_stage(
+        stage_val: &Value,
+        ratings: &[AsOf<PairwiseProbability>],
+        cutoff: Instant,
+    ) -> Result<Option<Self>> {
+        let Some(teams_arr) = stage_val["teams"].as_array() else {
+            return Ok(None);
+        };
+        if teams_arr.len() != SWISS_TEAMS {
+            return Ok(None);
         }
-        mask == u16::MAX
-    };
 
-    let all_bo3 = explicit_all_bo3
-        || (valid_r1 && r1_matches.iter().all(|&(_, _, f)| matches!(f, Format::Bo3)))
-        || (!valid_r1
-            && bucket_formats[0][0].is_none()
-            && stage_name.trim().eq_ignore_ascii_case("stage 3"));
-
-    let default_r1_format =
-        bucket_formats[0][0].unwrap_or(if all_bo3 { Format::Bo3 } else { Format::Bo1 });
-
-    let round1: [(usize, usize, Format); 8] = if valid_r1 {
-        std::array::from_fn(|k| r1_matches[k])
-    } else {
-        std::array::from_fn(|k| (seed_order[k], seed_order[k + 8], default_r1_format))
-    };
-
-    let format_for_bucket = |w: usize, l: usize| -> Format {
-        if let Some(f) = bucket_formats[w][l] {
-            return f;
+        let mut team_ids = [0_i64; SWISS_TEAMS];
+        for (idx, t) in teams_arr.iter().enumerate() {
+            team_ids[idx] = t["id"].as_i64().ok_or("invalid team id in Swiss stage")?;
         }
-        if w == 2 || l == 2 || all_bo3 {
-            Format::Bo3
-        } else {
-            Format::Bo1
-        }
-    };
 
-    let mut prob_bo1 = [[0.0_f64; SWISS_TEAMS]; SWISS_TEAMS];
-    let mut prob_bo3 = [[0.0_f64; SWISS_TEAMS]; SWISS_TEAMS];
-    let mut prob_bo5 = [[0.0_f64; SWISS_TEAMS]; SWISS_TEAMS];
-    for a in 0..SWISS_TEAMS {
-        for b in 0..SWISS_TEAMS {
-            if a != b {
-                prob_bo1[a][b] = series_win_prob(Format::Bo1, map_prob[a][b]);
-                prob_bo3[a][b] = series_win_prob(Format::Bo3, map_prob[a][b]);
-                prob_bo5[a][b] = series_win_prob(Format::Bo5, map_prob[a][b]);
+        let index_of = |id: i64| -> Option<usize> { team_ids.iter().position(|&tid| tid == id) };
+
+        let mut map_prob = [[0.5_f64; SWISS_TEAMS]; SWISS_TEAMS];
+        for (i, row) in map_prob.iter_mut().enumerate() {
+            row[i] = 0.0;
+        }
+        for rating in ratings {
+            let r = rating.at(cutoff)?;
+            if let (Some(a), Some(b)) = (index_of(r.first), index_of(r.second))
+                && a != b
+            {
+                let p = r.map.clamp(0.0, 1.0);
+                map_prob[a][b] = p;
+                map_prob[b][a] = 1.0 - p;
             }
         }
+
+        // Determine initial seeds 0..16 (0 = strongest seed).
+        let mut initial_seed = [0_u8; SWISS_TEAMS];
+        let explicit_seeds = stage_val["seeds"].as_array().and_then(|arr| {
+            if arr.len() != SWISS_TEAMS {
+                return None;
+            }
+            let mut order = Vec::with_capacity(SWISS_TEAMS);
+            let mut seen = 0_u16;
+            for v in arr {
+                let idx = index_of(v.as_i64()?)?;
+                if (seen & (1 << idx)) != 0 {
+                    return None;
+                }
+                seen |= 1 << idx;
+                order.push(idx);
+            }
+            Some(order)
+        });
+
+        let seed_order: Vec<usize> = if let Some(order) = explicit_seeds {
+            order
+        } else {
+            let mut order: Vec<usize> = (0..SWISS_TEAMS).collect();
+            order.sort_by(|&a, &b| {
+                let sum_a: f64 = (0..SWISS_TEAMS)
+                    .filter(|&j| j != a)
+                    .map(|j| map_prob[a][j])
+                    .sum();
+                let sum_b: f64 = (0..SWISS_TEAMS)
+                    .filter(|&j| j != b)
+                    .map(|j| map_prob[b][j])
+                    .sum();
+                let qa = (sum_a * 1e12).round() as i64;
+                let qb = (sum_b * 1e12).round() as i64;
+                qb.cmp(&qa).then_with(|| team_ids[a].cmp(&team_ids[b]))
+            });
+            order
+        };
+        for (rank, &team_idx) in seed_order.iter().enumerate() {
+            initial_seed[team_idx] = rank as u8;
+        }
+
+        let stage_name = stage_val["stage"]["name"].as_str().unwrap_or("");
+        let explicit_all_bo3 = stage_val["all_bo3"].as_bool().unwrap_or(false);
+
+        // Parse Round 1 pairings and any bucket format hints from `groups`.
+        let mut r1_matches: Vec<(usize, usize, Format)> = Vec::new();
+        let mut bucket_formats: [[Option<Format>; 3]; 3] = [[None; 3]; 3];
+        if let Some(groups) = stage_val["groups"].as_array() {
+            for g in groups {
+                let wins = g["wins"].as_u64().unwrap_or(0) as usize;
+                let losses = g["losses"].as_u64().unwrap_or(0) as usize;
+                let Some(matches) = g["matches"].as_array() else {
+                    continue;
+                };
+                for m in matches {
+                    let fmt = parse_format(m["format"].as_str());
+                    if wins < 3 && losses < 3 && fmt.is_some() {
+                        bucket_formats[wins][losses] = fmt;
+                    }
+                    if wins == 0 && losses == 0 {
+                        let ta = m["team_a"]["id"].as_i64().and_then(index_of);
+                        let tb = m["team_b"]["id"].as_i64().and_then(index_of);
+                        if let (Some(a), Some(b)) = (ta, tb)
+                            && a != b
+                        {
+                            r1_matches.push((a, b, fmt.unwrap_or(Format::Bo1)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let valid_r1 = r1_matches.len() == SWISS_TEAMS / 2 && {
+            let mut mask = 0_u16;
+            for &(a, b, _) in &r1_matches {
+                mask |= (1 << a) | (1 << b);
+            }
+            mask == u16::MAX
+        };
+
+        let all_bo3 = explicit_all_bo3
+            || (valid_r1 && r1_matches.iter().all(|&(_, _, f)| matches!(f, Format::Bo3)))
+            || (!valid_r1
+                && bucket_formats[0][0].is_none()
+                && stage_name.trim().eq_ignore_ascii_case("stage 3"));
+
+        let default_r1_format =
+            bucket_formats[0][0].unwrap_or(if all_bo3 { Format::Bo3 } else { Format::Bo1 });
+
+        let round1: [(usize, usize, Format); 8] = if valid_r1 {
+            std::array::from_fn(|k| r1_matches[k])
+        } else {
+            std::array::from_fn(|k| (seed_order[k], seed_order[k + 8], default_r1_format))
+        };
+
+        let formats = std::array::from_fn(|w| {
+            std::array::from_fn(|l| {
+                if let Some(f) = bucket_formats[w][l] {
+                    return f;
+                }
+                if w == 2 || l == 2 || all_bo3 {
+                    Format::Bo3
+                } else {
+                    Format::Bo1
+                }
+            })
+        });
+
+        Ok(Some(Self {
+            team_ids,
+            map_prob,
+            initial_seed,
+            round1,
+            formats,
+        }))
     }
 
-    let win_prob = |fmt: Format, a: usize, b: usize| -> f64 {
-        match fmt {
-            Format::Bo1 => prob_bo1[a][b],
-            Format::Bo3 => prob_bo3[a][b],
-            Format::Bo5 => prob_bo5[a][b],
+    pub fn index_of(&self, id: i64) -> Option<usize> {
+        self.team_ids.iter().position(|&tid| tid == id)
+    }
+
+    /// The formats the Stage's Matches are played in (the opening Matches and
+    /// every bucket of rounds 2 to 5), Bo1 first.
+    pub fn formats_used(&self) -> Vec<Format> {
+        let mut used: Vec<Format> = self.round1.iter().map(|&(_, _, f)| f).collect();
+        for buckets in ROUND_BUCKETS {
+            for &(w, l) in buckets {
+                used.push(self.formats[w as usize][l as usize]);
+            }
         }
-    };
+        [Format::Bo1, Format::Bo3, Format::Bo5]
+            .into_iter()
+            .filter(|f| used.contains(f))
+            .collect()
+    }
 
-    let tables = pairing_tables();
-    let sims = simulations.max(1);
-    let mut count_3_0 = [0_u32; SWISS_TEAMS];
-    let mut count_0_3 = [0_u32; SWISS_TEAMS];
-    let mut count_adv = [0_u32; SWISS_TEAMS];
-
-    const ROUND_BUCKETS: [&[(u8, u8)]; 4] = [
-        &[(1, 0), (0, 1)],
-        &[(2, 0), (1, 1), (0, 2)],
-        &[(2, 1), (1, 2)],
-        &[(2, 2)],
-    ];
-
-    for _ in 0..sims {
+    /// One simulated Stage: each team's finish (`OUT_*`). Draws one uniform
+    /// per Match: the opening Matches in order, then each round's buckets and
+    /// their pairs in order. Pools of a record are ordered by Buchholz (the
+    /// summed win-loss difference of the opponents so far), then initial seed,
+    /// and paired by the first rematch-free row of the priority table.
+    pub fn simulate(&self, probs: &SeriesMatrix, rng: &mut dyn RandomSource) -> [u8; SWISS_TEAMS] {
+        let tables = pairing_tables();
         let mut wins = [0_u8; SWISS_TEAMS];
         let mut losses = [0_u8; SWISS_TEAMS];
         let mut played = [0_u16; SWISS_TEAMS];
 
         // Round 1
-        for &(a, b, fmt) in &round1 {
+        for &(a, b, fmt) in &self.round1 {
             played[a] |= 1 << b;
             played[b] |= 1 << a;
-            if rng.next_f64() < win_prob(fmt, a, b) {
+            if rng.next_f64() < probs.get(fmt, a, b) {
                 wins[a] += 1;
                 losses[b] += 1;
             } else {
@@ -305,8 +364,9 @@ pub(crate) fn solve_swiss(
                         len += 1;
                     }
                 }
-                pool[..len].sort_unstable_by_key(|&t| (Reverse(buchholz[t]), initial_seed[t]));
-                let fmt = format_for_bucket(bw as usize, bl as usize);
+                pool[..len]
+                    .sort_unstable_by_key(|&t| (Reverse(buchholz[t]), self.initial_seed[t]));
+                let fmt = self.formats[bw as usize][bl as usize];
 
                 let pairs: &[(usize, usize)] = match len {
                     4 => tables
@@ -343,7 +403,7 @@ pub(crate) fn solve_swiss(
                     let (a, b) = (pool[i], pool[j]);
                     played[a] |= 1 << b;
                     played[b] |= 1 << a;
-                    if rng.next_f64() < win_prob(fmt, a, b) {
+                    if rng.next_f64() < probs.get(fmt, a, b) {
                         wins[a] += 1;
                         losses[b] += 1;
                     } else {
@@ -354,23 +414,65 @@ pub(crate) fn solve_swiss(
             }
         }
 
-        for t in 0..SWISS_TEAMS {
+        std::array::from_fn(|t| {
             if wins[t] == 3 {
-                if losses[t] == 0 {
-                    count_3_0[t] += 1;
-                } else {
-                    count_adv[t] += 1;
-                }
+                if losses[t] == 0 { OUT_3_0 } else { OUT_ADVANCE }
             } else if losses[t] == 3 && wins[t] == 0 {
-                count_0_3[t] += 1;
+                OUT_0_3
+            } else {
+                OUT_OTHER
+            }
+        })
+    }
+}
+
+/// The Pick'em payload of an assignment (team indices per category: 3-0,
+/// 0-3, advance): each category ordered by its simulated probability, ties by
+/// team id.
+pub(crate) fn payload(
+    team_ids: &[i64; SWISS_TEAMS],
+    marginals: [&[f64; SWISS_TEAMS]; 3],
+    mut picks: [Vec<usize>; 3],
+) -> Value {
+    for (p, idx) in marginals.iter().zip(picks.iter_mut()) {
+        idx.sort_by(|&a, &b| {
+            p[b].total_cmp(&p[a])
+                .then_with(|| team_ids[a].cmp(&team_ids[b]))
+        });
+    }
+    let [three_nil, zero_three, advance] = picks;
+    json!({
+        "three_nil": three_nil.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
+        "zero_three": zero_three.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
+        "advance": advance.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn solve_swiss(
+    stage_val: &Value,
+    ratings: &[AsOf<PairwiseProbability>],
+    cutoff: Instant,
+    simulations: usize,
+    rng: &mut dyn RandomSource,
+    avoid: Option<super::Avoid<'_>>,
+) -> Result<Option<Value>> {
+    let Some(setup) = SwissSetup::from_stage(stage_val, ratings, cutoff)? else {
+        return Ok(None);
+    };
+    let probs = SeriesMatrix::from_map(&setup.map_prob);
+    let sims = simulations.max(1);
+    let mut counts = [[0_u32; SWISS_TEAMS]; 3];
+    for _ in 0..sims {
+        for (t, o) in setup.simulate(&probs, rng).into_iter().enumerate() {
+            if o != OUT_OTHER {
+                counts[o as usize][t] += 1;
             }
         }
     }
 
     let inv = 1.0 / (sims as f64);
-    let mut p30: [f64; SWISS_TEAMS] = std::array::from_fn(|i| count_3_0[i] as f64 * inv);
-    let mut p03: [f64; SWISS_TEAMS] = std::array::from_fn(|i| count_0_3[i] as f64 * inv);
-    let mut padv: [f64; SWISS_TEAMS] = std::array::from_fn(|i| count_adv[i] as f64 * inv);
+    let [mut p30, mut p03, mut padv]: [[f64; SWISS_TEAMS]; 3] =
+        counts.map(|c| std::array::from_fn(|i| c[i] as f64 * inv));
     if let Some(avoid) = avoid {
         // A pick the field shares gains nothing against the field: it is worth
         // less in the assignment.
@@ -380,40 +482,22 @@ pub(crate) fn solve_swiss(
             ("advance", &mut padv),
         ] {
             for id in avoid.picks[bucket].as_array().into_iter().flatten() {
-                if let Some(i) = id.as_i64().and_then(index_of) {
+                if let Some(i) = id.as_i64().and_then(|id| setup.index_of(id)) {
                     p[i] *= 1.0 - avoid.discount;
                 }
             }
         }
     }
 
-    let (mut three_nil_idx, mut zero_three_idx, mut advance_idx) =
-        optimal_swiss_assignment(&p30, &p03, &padv);
-
-    three_nil_idx.sort_by(|&a, &b| {
-        p30[b]
-            .total_cmp(&p30[a])
-            .then_with(|| team_ids[a].cmp(&team_ids[b]))
-    });
-    zero_three_idx.sort_by(|&a, &b| {
-        p03[b]
-            .total_cmp(&p03[a])
-            .then_with(|| team_ids[a].cmp(&team_ids[b]))
-    });
-    advance_idx.sort_by(|&a, &b| {
-        padv[b]
-            .total_cmp(&padv[a])
-            .then_with(|| team_ids[a].cmp(&team_ids[b]))
-    });
-
-    Ok(Some(json!({
-        "three_nil": three_nil_idx.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
-        "zero_three": zero_three_idx.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
-        "advance": advance_idx.into_iter().map(|i| team_ids[i]).collect::<Vec<_>>(),
-    })))
+    let (three_nil, zero_three, advance) = optimal_swiss_assignment(&p30, &p03, &padv);
+    Ok(Some(payload(
+        &setup.team_ids,
+        [&p30, &p03, &padv],
+        [three_nil, zero_three, advance],
+    )))
 }
 
-fn optimal_swiss_assignment(
+pub(crate) fn optimal_swiss_assignment(
     p30: &[f64; SWISS_TEAMS],
     p03: &[f64; SWISS_TEAMS],
     padv: &[f64; SWISS_TEAMS],

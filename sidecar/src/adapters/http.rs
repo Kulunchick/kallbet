@@ -195,6 +195,27 @@ impl LeaguePlatform for HttpPlatform {
             })
             .collect())
     }
+    async fn results(&self, token: &str, league: i64) -> Result<Vec<MatchOutcome>> {
+        let view = send(
+            self.client
+                .get(self.url(&format!("leagues/{league}/matches")))
+                .bearer_auth(token),
+        )
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+        Ok(parse_results(&view))
+    }
+    async fn publish_monitoring(&self, report: &serde_json::Value) -> Result<()> {
+        send(
+            self.client
+                .put(self.url("ops/monitoring"))
+                .bearer_auth(self.secret.expose())
+                .json(report),
+        )
+        .await?;
+        Ok(())
+    }
     async fn standing(&self, token: &str, league: i64) -> Result<Option<Standing>> {
         let get = |path: String| {
             let req = self.client.get(self.url(&path)).bearer_auth(token);
@@ -374,6 +395,29 @@ impl LeaguePlatform for HttpPlatform {
 
 /// The bot's standing from `GET /me`, the Leaderboard and the Match view.
 /// `None` when the bot is not on the Leaderboard.
+/// The Matches of a League's Matches view that have a result: `finished` with
+/// its winner (a Void has none) and `cancelled` (always a Void).
+pub(crate) fn parse_results(view: &serde_json::Value) -> Vec<MatchOutcome> {
+    view["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s["groups"].as_array().into_iter().flatten())
+        .flat_map(|g| g["matches"].as_array().into_iter().flatten())
+        .filter_map(|m| {
+            let winner = match m["status"].as_str()? {
+                "finished" => m["winner"].as_i64(),
+                "cancelled" => None,
+                _ => return None,
+            };
+            Some(MatchOutcome {
+                match_id: m["id"].as_i64()?,
+                winner,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn parse_standing(
     me: &serde_json::Value,
     board: &serde_json::Value,

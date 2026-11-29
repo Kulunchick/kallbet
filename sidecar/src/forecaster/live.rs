@@ -85,8 +85,18 @@ impl Fallback {
         }
     }
 
+    /// The reason's short key, as the monitoring log records it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingInputs(_) => "missing_inputs",
+            Self::NoModelFile(_) => "no_model_file",
+            Self::FeatureOrder(_) => "feature_order",
+            Self::InvalidModel(_) => "invalid_model",
+        }
+    }
+
     /// The reason in the three interface languages (en, ru, uk).
-    fn localized(&self) -> [&'static str; 3] {
+    pub fn localized(&self) -> [&'static str; 3] {
         match self {
             Self::MissingInputs(_) => [
                 "missing inputs",
@@ -456,14 +466,24 @@ impl LiveForecaster {
         format: Format,
         cutoff: Instant,
     ) -> Forecast {
-        let request = FeatureRequest {
+        self.forecast(store, &self.pairwise_request(teams, format, cutoff))
+            .await
+    }
+
+    /// The request [`Self::pairwise`] makes: no Match id, teams by key.
+    pub fn pairwise_request(&self, teams: [&str; 2], format: Format, cutoff: Instant) -> FeatureRequest {
+        FeatureRequest {
             match_id: None,
             cutoff: cutoff.timestamp_micros(),
             teams: teams.map(team_key),
             format,
             tier: Some(self.tier.clone()),
-        };
-        self.forecast(store, &request).await
+        }
+    }
+
+    /// Why no forecast is possible at all (the models did not load).
+    pub fn unavailable(&self) -> Option<Fallback> {
+        self.current().models.as_ref().err().cloned()
     }
 
     /// The probability a live bot decides `view`'s Match from: the

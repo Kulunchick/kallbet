@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration};
 use flate2::read::GzDecoder;
 use kallbet::{
-    domain::StageKind,
+    domain::{EventId, MatchId, StageKind},
     poller,
     testing::{EventSnapshotBuilder, TEST_BOT_SECRET},
 };
@@ -439,6 +439,9 @@ impl LeaguePlatform for Scripted {
     async fn standing(&self, _: &str, _: i64) -> Result<Option<Standing>> {
         Ok(self.standing.lock().unwrap().clone())
     }
+    async fn results(&self, token: &str, league: i64) -> Result<Vec<MatchOutcome>> {
+        self.inner.results(token, league).await
+    }
 }
 
 fn bot(key: &str, policy: Value, invite: &str) -> Value {
@@ -654,4 +657,46 @@ async fn the_dp_catch_up_takes_the_forecasters_probability_and_still_refuses_the
     assert_eq!(anchor_plain["rationale"], anchor_dp["rationale"]);
     let en = anchor_dp["rationale"]["summary"]["en"].as_str().unwrap();
     assert!(en.starts_with("No forecast from lgbm-ext") && en.contains("no model file"), "{en}");
+}
+
+#[tokio::test]
+async fn a_forecast_is_logged_when_made_and_scored_once_when_the_match_finishes() {
+    let models = models();
+    let mut l = live(
+        |invite| {
+            json!([
+                bot("forecaster", forecaster_policy("ensemble", &models), invite),
+                bot("vrs", json!("VrsOnly"), invite),
+            ])
+        },
+        json!({}),
+        None,
+    )
+    .await;
+    let (at, _) = l.picks(2).await;
+    // Only the forecaster bot is logged, once, with the anchor at the same instant.
+    let before = l.sidecar.audit.forecaster_metrics(None).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let v = &before[0];
+    assert_eq!((v.variant.as_str(), v.model_version.as_str()), ("ensemble", "2026-11-01"));
+    assert_eq!((v.forecasts, v.scored), (1, 0));
+    assert_eq!(v.fallbacks.total, 0);
+
+    // MOUZ beat Vitality 2-0; the next ticks score the forecast, exactly once.
+    l.h.app.source.finish(EventId(99), MatchId(42), "MOUZ", (2, 0));
+    l.h.app.clock.set(l.start + Duration::hours(3));
+    poller::tick(&l.h.app.state).await;
+    for minutes in [180, 181] {
+        l.h.tick(&mut l.sidecar, l.start + Duration::minutes(minutes)).await.unwrap();
+        let after = l.sidecar.audit.forecaster_metrics(None).await.unwrap();
+        assert_eq!((after[0].forecasts, after[0].scored), (1, 1), "tick at +{minutes} min after {at}");
+    }
+    let model = after_model(&l).await;
+    assert_eq!(model.n, 1);
+    assert!(l.sidecar.audit.unscored_matches("forecaster").await.unwrap().is_empty());
+    assert!(l.sidecar.audit.failures().await.unwrap().is_empty());
+}
+
+async fn after_model(l: &Live) -> kallbet_ai::monitoring::metrics::Scores {
+    l.sidecar.audit.forecaster_metrics(None).await.unwrap().remove(0).model.unwrap()
 }

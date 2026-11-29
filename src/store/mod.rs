@@ -7,6 +7,7 @@ pub mod events;
 pub mod external_ids;
 pub mod leagues;
 pub mod notification_log;
+pub mod ops;
 pub mod overrides;
 pub mod pickems;
 pub mod predictions;

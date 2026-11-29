@@ -37,11 +37,17 @@ pub struct Sidecar {
     /// Bots on the `Forecaster` policy (ticket #72), by bot key.
     pub(crate) forecasters:
         std::collections::HashMap<String, crate::forecaster::live::LiveForecaster>,
+    /// Bots that opted into the forecaster Pick'em (ticket #74), by bot key.
+    pub(crate) pickem_forecasts:
+        std::collections::HashMap<String, crate::adapters::pickem::PickemForecastConfig>,
     /// The forecaster's feature store. Until the SQLite adapter (#69) is wired
     /// it has no rows, and a `Forecaster` bot's Matches fall back to the anchor.
     pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
     pub audit: Audit,
     pub ports: Ports,
+    /// Monitoring of the forecaster and the collectors (ticket #75); `None`
+    /// pushes and sends nothing.
+    pub monitor: Option<crate::monitoring::Monitor>,
     pub on_failure: OnFailure,
     /// Invite Links (bot key, link) that answered `invite_invalid` or
     /// `league_archived` in this run: logged once, then skipped.
@@ -68,13 +74,23 @@ impl Sidecar {
             promotions: Default::default(),
             catch_ups: Default::default(),
             forecasters: Default::default(),
+            pickem_forecasts: Default::default(),
             feature_store: Arc::new(crate::forecaster::live::NoFeatureStore),
             audit,
             ports,
+            monitor: None,
             on_failure: OnFailure::Isolate,
             dead_invites: Default::default(),
             tokens: Default::default(),
         }
+    }
+    /// A bot's forecaster for the Pick'em step, when it opted in (#74).
+    fn pickem_forecast(&self, bot: &BotProfile) -> Option<crate::adapters::pickem::PickemForecast<'_>> {
+        Some(crate::adapters::pickem::PickemForecast {
+            forecaster: self.forecasters.get(&bot.bot_key)?,
+            store: self.feature_store.as_ref(),
+            config: *self.pickem_forecasts.get(&bot.bot_key)?,
+        })
     }
     pub fn on_failure(mut self, on_failure: OnFailure) -> Self {
         self.on_failure = on_failure;
@@ -95,10 +111,41 @@ impl Sidecar {
                 Err(e) => error = Some(e),
             }
         }
+        self.monitor_step(now).await;
         match error {
             Some(e) => Err(e),
             None => Ok(submitted),
         }
+    }
+    /// Pushes the monitoring report and sends the daily summary when due. A
+    /// failure is logged and never fails the tick.
+    async fn monitor_step(&self, now: Instant) {
+        let Some(monitor) = &self.monitor else { return };
+        let platform = self.ports.platform.clone();
+        let stepped = monitor
+            .step(&self.audit, now, |report| async move {
+                platform.publish_monitoring(&report).await
+            })
+            .await;
+        if let Err(e) = stepped {
+            tracing::warn!(error = %e, "monitoring step failed");
+        }
+    }
+    /// Scores `bot`'s forecasts whose Match has a result.
+    async fn score_forecasts(&self, bot: &BotProfile, token: &str, league: i64, now: Instant) -> Result<()> {
+        if !self.forecasters.contains_key(&bot.bot_key) {
+            return Ok(());
+        }
+        let waiting = self.audit.unscored_matches(&bot.bot_key).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        for result in self.ports.platform.results(token, league).await? {
+            if waiting.contains(&result.match_id) {
+                self.audit.score_forecasts(result, now).await?;
+            }
+        }
+        Ok(())
     }
     /// Logs and records a failed step, unless it must end the tick: a leak
     /// always does, and with `OnFailure::Abort` every failure does.
@@ -200,10 +247,11 @@ impl Sidecar {
                 league: Some(league),
                 ..At::default()
             };
+            let forecast = self.pickem_forecast(bot);
             let pickem = self
                 .ports
                 .pickem
-                .tick(platform, token, bot, league, now, &self.audit)
+                .tick(platform, token, bot, league, now, &self.audit, forecast)
                 .await;
             match pickem {
                 Ok(failures) => {
@@ -216,6 +264,9 @@ impl Sidecar {
                     }
                 }
                 Err(e) => self.failed(bot, now, "pickem", at, e).await?,
+            }
+            if let Err(e) = self.score_forecasts(bot, token, league, now).await {
+                self.failed(bot, now, "score", at, e).await?;
             }
             let matches = match platform.matches(token, league).await {
                 Ok(matches) => matches,
@@ -410,6 +461,11 @@ impl Sidecar {
                     (pick, _) => pick,
                 };
                 self.audit.decide(run_id, pick.as_ref()).await?;
+                if let Criterion::Forecaster(forecaster, view, outcome) = criterion {
+                    self.audit
+                        .record_forecast(&forecast_record(bot, forecaster, view, outcome, pick.as_ref(), now)?)
+                        .await?;
+                }
                 let Some(pick) = pick else { return Ok(0) };
                 pick
             }
@@ -479,6 +535,33 @@ impl Sidecar {
         Ok(1)
     }
 }
+/// The forecast log's row for what the forecaster decided one Match from.
+fn forecast_record(
+    bot: &BotProfile,
+    forecaster: &crate::forecaster::live::LiveForecaster,
+    view: &adapters::lab::MatchView,
+    outcome: &crate::forecaster::live::Outcome,
+    pick: Option<&Prediction>,
+    now: Instant,
+) -> Result<crate::monitoring::log::Forecast> {
+    let anchor_p = view.anchor()?;
+    Ok(crate::monitoring::log::Forecast {
+        bot: bot.bot_key.clone(),
+        match_id: view.game.id,
+        event_id: view.game.event_id,
+        team_a_id: view.game.team_a.id,
+        team_b_id: view.game.team_b.id,
+        variant: forecaster.variant().label().to_owned(),
+        model_version: forecaster.version().unwrap_or_else(|| "unavailable".into()),
+        p: outcome.live.probability.or(anchor_p).unwrap_or(0.5),
+        pick_team_id: pick.map(|p| p.team_id),
+        fallback_reason: outcome.fallback.as_ref().map(|f| f.kind().to_owned()),
+        fallback_detail: outcome.fallback.as_ref().map(|f| f.detail().to_owned()),
+        anchor_p,
+        forecasted_at: now,
+    })
+}
+
 /// What a promoted criterion or the forecaster made of a Match.
 enum Criterion<'a> {
     Promotion(
