@@ -346,14 +346,24 @@ impl LiveForecaster {
         format: Format,
         cutoff: Instant,
     ) -> Forecast {
-        let request = FeatureRequest {
+        self.forecast(store, &self.pairwise_request(teams, format, cutoff))
+            .await
+    }
+
+    /// The request [`Self::pairwise`] makes: no Match id, teams by key.
+    pub fn pairwise_request(&self, teams: [&str; 2], format: Format, cutoff: Instant) -> FeatureRequest {
+        FeatureRequest {
             match_id: None,
             cutoff: cutoff.timestamp_micros(),
             teams: teams.map(team_key),
             format,
             tier: Some(self.tier.clone()),
-        };
-        self.forecast(store, &request).await
+        }
+    }
+
+    /// Why no forecast is possible at all (the models did not load).
+    pub fn unavailable(&self) -> Option<&Fallback> {
+        self.models.as_ref().err()
     }
 
     /// The probability a live bot decides `view`'s Match from: the

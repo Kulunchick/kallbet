@@ -202,50 +202,6 @@ impl Inputs {
     }
 }
 
-/// The forecaster's matrix of a Swiss Stage (`None` when the view is not a
-/// 16-team Swiss Stage), at the Stage cutoff, with the anchor's probability
-/// for a pairing it cannot predict.
-async fn forecast_matrix(
-    fc: super::PickemForecast<'_>,
-    sp: &StagePickem,
-    ratings: &[AsOf<PairwiseProbability>],
-    stage_cutoff: Instant,
-) -> Result<Option<super::StageMatrix>> {
-    let Some(formats) = super::stage_formats(&sp.stage, ratings, stage_cutoff)? else {
-        return Ok(None);
-    };
-    let anchor = super::forecast::anchor_lookup(ratings, stage_cutoff)?;
-    let lookup = |a: i64, b: i64| anchor.get(&(a, b)).copied().unwrap_or(0.5);
-    let started = std::time::Instant::now();
-    let matrix = super::build_matrix(
-        fc.forecaster,
-        fc.store,
-        &sp.teams,
-        &formats,
-        &lookup,
-        stage_cutoff,
-    )
-    .await;
-    tracing::info!(
-        stage = sp.ordinal,
-        cells = matrix.cells.len(),
-        anchor_pairs = matrix.anchored.len(),
-        ms = started.elapsed().as_millis() as u64,
-        "forecaster Pick'em matrix"
-    );
-    Ok(Some(matrix))
-}
-
-/// Runs CPU-bound work (the 200k-run simulation) off the async workers when
-/// the runtime has several (`block_in_place` is refused on a current-thread
-/// runtime, where it simply runs).
-fn cpu_bound<T>(work: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
-        _ => work(),
-    }
-}
-
 /// Who runs the Pick'em step, where and when.
 #[derive(Clone, Copy)]
 struct Step<'a> {
@@ -265,7 +221,15 @@ pub struct PickemRunner {
     odds: Arc<dyn OddsSource>,
     context: Arc<dyn ContextEnricher>,
     solver: Arc<dyn PickemSolver>,
+    /// Forecaster matrices by (forecaster, Stage teams and formats, cutoff),
+    /// with when they were built: 240 forecasts are seconds of CPU, so a
+    /// matrix is reused for [`MATRIX_TTL`] (the refresh window ticks every
+    /// minute) and across a bot's Leagues on the same Stage.
+    matrices: std::sync::Mutex<HashMap<String, (Instant, super::StageMatrix)>>,
 }
+
+/// How long a forecaster matrix is reused before the store is asked again.
+const MATRIX_TTL: Duration = Duration::minutes(15);
 
 impl PickemRunner {
     pub fn new(
@@ -281,7 +245,66 @@ impl PickemRunner {
             odds,
             context,
             solver,
+            matrices: Default::default(),
         }
+    }
+
+    /// The Stage's forecaster matrix, built at most once per [`MATRIX_TTL`].
+    async fn matrix(
+        &self,
+        fc: super::PickemForecast<'_>,
+        sp: &StagePickem,
+        ratings: &[AsOf<PairwiseProbability>],
+        now: Instant,
+        stage_cutoff: Instant,
+    ) -> Result<Option<super::StageMatrix>> {
+        let Some(formats) = super::stage_formats(&sp.stage, ratings, stage_cutoff)? else {
+            return Ok(None);
+        };
+        let mut teams: Vec<(i64, &str)> = sp.teams.iter().map(|t| (t.id, t.name.as_str())).collect();
+        teams.sort_unstable();
+        let anchor = super::forecast::anchor_lookup(ratings, stage_cutoff)?;
+        let mut anchor_q: Vec<(i64, i64, i64)> = anchor
+            .iter()
+            .map(|(&(a, b), &p)| (a, b, (p * 1e9).round() as i64))
+            .collect();
+        anchor_q.sort_unstable();
+        let key = crate::digest(
+            json!([fc.forecaster.identity, teams, formats, stage_cutoff, anchor_q])
+                .to_string()
+                .as_bytes(),
+        );
+        let cached = self.matrices.lock().ok().and_then(|m| {
+            m.get(&key)
+                .filter(|(at, _)| now >= *at && now - *at < MATRIX_TTL)
+                .map(|(_, matrix)| matrix.clone())
+        });
+        if let Some(matrix) = cached {
+            return Ok(Some(matrix));
+        }
+        let lookup = |a: i64, b: i64| anchor.get(&(a, b)).copied().unwrap_or(0.5);
+        let started = std::time::Instant::now();
+        let matrix = super::build_matrix(
+            fc.forecaster,
+            fc.store,
+            &sp.teams,
+            &formats,
+            &lookup,
+            stage_cutoff,
+        )
+        .await;
+        tracing::info!(
+            stage = sp.ordinal,
+            cells = matrix.cells.len(),
+            anchor_pairs = matrix.anchored.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "forecaster Pick'em matrix"
+        );
+        if let Ok(mut m) = self.matrices.lock() {
+            m.retain(|_, (at, _)| now >= *at && now - *at < MATRIX_TTL);
+            m.insert(key, (now, matrix.clone()));
+        }
+        Ok(Some(matrix))
     }
 
     /// The hash of the roster facts (Liquipedia rosters and VRS roster diffs)
@@ -466,7 +489,7 @@ impl PickemRunner {
         let ratings = self.gather_ratings(&sp, now, stage_cutoff).await?;
         let matrix = match forecast {
             Some(fc) if kind == "swiss" => {
-                forecast_matrix(fc, &sp, &ratings, stage_cutoff).await?
+                self.matrix(fc, &sp, &ratings, now, stage_cutoff).await?
             }
             _ => None,
         };
@@ -496,7 +519,7 @@ impl PickemRunner {
                         .map(|c| AsOf::new(*c, now, stage_cutoff))
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     let plan = fc.config.plan();
-                    cpu_bound(|| {
+                    super::forecast::cpu_bound(|| {
                         self.solver
                             .solve_forecast(&stage_as_of, &ratings, &series, plan, stage_cutoff)
                     })?
