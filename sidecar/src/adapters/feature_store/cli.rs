@@ -2,24 +2,29 @@
 //!
 //! ```text
 //! backfill --archive DIR     import the research archive once (read-only; idempotent)
-//! collect [--loop SECONDS]   PandaScore finished Matches (PANDASCORE_TOKEN); HLTV once #68 lands
+//! collect [--loop SECONDS]   PandaScore finished Matches (PANDASCORE_TOKEN) and, with
+//!                            SIDECAR_HLTV_ENABLED=true, HLTV pages through the shared client
 //! counts                     rows per table and the collector state
-//! clear-hltv-stop            resume HLTV collection after the operator checked a stop
 //! ```
-use super::collect::{self, FinishedSettings, PandaScoreHttp};
+//!
+//! The HLTV stop, budget and pacing are the shared client's (ticket #68):
+//! `kallbet-ai hltv status | stops | clear-stop --db FILE`.
+use super::collect::{self, FinishedSettings, GuardedPages, HltvPageSource, PandaScoreHttp};
 use super::{SqliteFeatureStore, backfill::backfill, store::micros};
+use crate::adapters::hltv::{
+    HLTV_ORIGIN, HltvScheduler, HltvSettings, OperatorAlert, SqliteGuardStore,
+};
 use crate::{Clock, Result, adapters::baseline::SystemClock};
-use std::{fmt::Write, path::PathBuf, time::Duration};
+use std::{fmt::Write, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{error, info, warn};
 
-pub const USAGE: &str = "usage: kallbet-ai feature-store (backfill --archive DIR | collect [--loop SECONDS] | counts | clear-hltv-stop) --db FILE";
+pub const USAGE: &str = "usage: kallbet-ai feature-store (backfill --archive DIR | collect [--loop SECONDS] | counts) --db FILE";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Backfill { archive: PathBuf },
     Collect { every: Option<u64> },
     Counts,
-    ClearHltvStop,
 }
 
 pub fn parse(args: &[String]) -> Result<(Command, PathBuf)> {
@@ -51,7 +56,6 @@ pub fn parse(args: &[String]) -> Result<(Command, PathBuf)> {
         },
         "collect" => Command::Collect { every },
         "counts" => Command::Counts,
-        "clear-hltv-stop" => Command::ClearHltvStop,
         other => return Err(format!("unknown feature-store command {other:?}\n{USAGE}").into()),
     };
     Ok((command, db))
@@ -62,21 +66,45 @@ async fn counts(store: &SqliteFeatureStore) -> Result<String> {
     for (table, n) in store.counts().await? {
         writeln!(out, "{table:<26} {n:>8}")?;
     }
-    for name in [collect::PANDASCORE, collect::HLTV] {
-        let s = collect::state(store, name).await?;
-        writeln!(
-            out,
-            "{name:<26} last run {:?}, watermark {:?}, stopped {:?}",
-            s.last_run_at, s.watermark, s.stop_reason
-        )?;
-    }
+    let s = collect::state(store, collect::PANDASCORE).await?;
+    writeln!(
+        out,
+        "{:<26} last run {:?}, watermark {:?}",
+        collect::PANDASCORE,
+        s.last_run_at,
+        s.watermark
+    )?;
     Ok(out)
+}
+
+/// The HLTV page source of this process: the shared guarded client over the
+/// same SQLite file, when `SIDECAR_HLTV_ENABLED=true` (and the build has the
+/// impersonating transport).
+async fn hltv_source(db: &std::path::Path, clock: Arc<dyn Clock>) -> Result<Option<GuardedPages>> {
+    let settings = HltvSettings::from_env()?;
+    if !settings.enabled {
+        info!("SIDECAR_HLTV_ENABLED is not true: HLTV collection skipped");
+        return Ok(None);
+    }
+    let seed = clock.now().timestamp_nanos_opt().unwrap_or_default() as u64;
+    let ios = settings.ios_version_or(seed);
+    let http = hltv_client::build_transport(HLTV_ORIGIN, ios.major)?;
+    let scheduler = HltvScheduler::new(
+        &settings,
+        ios,
+        http,
+        Arc::new(SqliteGuardStore::open(db).await?),
+        Arc::new(OperatorAlert::new(&settings)),
+        clock,
+        Arc::new(hltv_client::TokioPause),
+    )?;
+    Ok(Some(GuardedPages::new(scheduler.client(), HLTV_ORIGIN)))
 }
 
 pub async fn run(args: &[String]) -> Result<String> {
     let (command, db) = parse(args)?;
     let store = SqliteFeatureStore::open(&db).await?;
-    let clock = SystemClock;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     match command {
         Command::Backfill { archive } => {
             let report = backfill(&store, &archive, micros(clock.now())).await?;
@@ -87,11 +115,6 @@ pub async fn run(args: &[String]) -> Result<String> {
             ))
         }
         Command::Counts => counts(&store).await,
-        Command::ClearHltvStop => Ok(if collect::clear_hltv_stop(&store).await? {
-            "HLTV stop cleared".into()
-        } else {
-            "HLTV collection was not stopped".into()
-        }),
         Command::Collect { every } => {
             let token = std::env::var("PANDASCORE_TOKEN")
                 .ok()
@@ -99,16 +122,32 @@ pub async fn run(args: &[String]) -> Result<String> {
                 .ok_or("PANDASCORE_TOKEN is required for the PandaScore collector")?;
             let source = PandaScoreHttp::new(token);
             let settings = FinishedSettings::default();
-            warn!("HLTV page source not wired yet (ticket #68): HLTV collection skipped");
+            let hltv = match hltv_source(&db, clock.clone()).await {
+                Ok(source) => source,
+                Err(e) => {
+                    warn!(error = %e, "HLTV client not available: HLTV collection skipped");
+                    None
+                }
+            };
+            let hltv_settings = collect::HltvSettings::default();
             loop {
-                match collect::collect_finished(&store, &source, micros(clock.now()), &settings)
-                    .await
-                {
-                    Ok(r) => info!(?r, "feature store collect pass"),
+                let now = micros(clock.now());
+                match collect::collect_finished(&store, &source, now, &settings).await {
+                    Ok(r) => info!(?r, "PandaScore collect pass"),
                     Err(e) if every.is_some() => {
-                        error!(error = %e, "feature store collect pass failed")
+                        error!(error = %e, "PandaScore collect pass failed")
                     }
                     Err(e) => return Err(e.into()),
+                }
+                if let Some(pages) = &hltv {
+                    let pages: &dyn HltvPageSource = pages;
+                    match collect::collect_hltv(&store, pages, micros(clock.now()), &hltv_settings)
+                        .await
+                    {
+                        Ok(r) => info!(?r, "HLTV collect pass"),
+                        Err(e) if every.is_some() => error!(error = %e, "HLTV collect pass failed"),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 let Some(seconds) = every else { break };
                 tokio::time::sleep(Duration::from_secs(seconds.max(60))).await;

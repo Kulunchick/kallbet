@@ -527,16 +527,3 @@ pub fn started_at(html: &str) -> Option<i64> {
         .ok()?;
     Some(ms * 1000)
 }
-
-/// HLTV match ids linked from a listing page (`/matches`): `/matches/<id>/<slug>`.
-pub fn listed_match_ids(html: &str) -> Vec<i64> {
-    static LINK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"href="/matches/(\d+)/[^"]+""#).unwrap());
-    let mut ids: Vec<i64> = LINK
-        .captures_iter(html)
-        .filter_map(|c| c[1].parse().ok())
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}

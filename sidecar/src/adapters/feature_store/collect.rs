@@ -3,16 +3,17 @@
 //! - `collect_finished`: PandaScore finished Matches of every tier, newest
 //!   first, until a page reaches the stored watermark (less an overlap for
 //!   late corrections).
-//! - `collect_hltv`: through an `HltvPageSource` (the shared impersonating
-//!   client of ticket #68 in production, saved pages in tests): the weekly
-//!   world ranking, the `/matches` listing (targets), pre-match views of
-//!   upcoming Matches, and records of finished ones. The first challenge,
-//!   403 or 429 stops all HLTV collection and the stop is persisted until
-//!   the operator clears it (`clear_hltv_stop`). No retry, no evasion, and
+//! - `collect_hltv`: through an `HltvPageSource` (`GuardedPages`: the shared
+//!   guarded client of ticket #68), the weekly world ranking, pre-match views
+//!   of upcoming Matches and records of finished ones. Targets come from the
+//!   HLTV match ids that saved Liquipedia revisions name (`|hltv=`) and from
+//!   the past-matches and head-to-head links of collected pages (the
+//!   `/matches` listing is outside the client's path policy). The stop rule
+//!   is the client's: the first challenge, 403 or 429 opens its persisted
+//!   stop (`hltv_stops`, migration 6800) and nothing is fetched until the
+//!   operator runs `kallbet-ai hltv clear-stop`. No retry, no evasion, and
 //!   no odds are read from any page.
-use super::hltv_pages::{
-    linked_match_ids, listed_match_ids, parse_page, parse_ranking, started_at,
-};
+use super::hltv_pages::{linked_match_ids, parse_page, parse_ranking, started_at};
 use super::records::{badges, end_of_day, finished_match, stored_record, week_entries};
 use super::store::{SqliteFeatureStore, StoreError, StoredPage, Upsert};
 use crate::adapters::hltv_research::parse::{is_cloudflare_challenge, parse_match_page};
@@ -38,27 +39,21 @@ pub enum CollectError {
 pub struct CollectorState {
     pub last_run_at: Option<Timestamp>,
     pub watermark: Option<Timestamp>,
-    pub stopped_at: Option<Timestamp>,
-    pub stop_reason: Option<String>,
 }
 
 pub async fn state(
     store: &SqliteFeatureStore,
     collector: &str,
 ) -> Result<CollectorState, StoreError> {
-    type Row = (Option<i64>, Option<i64>, Option<i64>, Option<String>);
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT last_run_at, watermark, stopped_at, stop_reason FROM fs_collector_state WHERE collector = ?",
-    )
-    .bind(collector)
-    .fetch_optional(store.pool())
-    .await?;
+    let row: Option<(Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT last_run_at, watermark FROM fs_collector_state WHERE collector = ?")
+            .bind(collector)
+            .fetch_optional(store.pool())
+            .await?;
     Ok(
-        row.map_or_else(CollectorState::default, |(l, w, s, r)| CollectorState {
+        row.map_or_else(CollectorState::default, |(l, w)| CollectorState {
             last_run_at: l,
             watermark: w,
-            stopped_at: s,
-            stop_reason: r,
         }),
     )
 }
@@ -69,15 +64,13 @@ async fn save_state(
     s: &CollectorState,
 ) -> Result<(), StoreError> {
     sqlx::query(
-        "INSERT INTO fs_collector_state(collector, last_run_at, watermark, stopped_at, stop_reason)
-         VALUES(?,?,?,?,?) ON CONFLICT(collector) DO UPDATE SET last_run_at=excluded.last_run_at,
-         watermark=excluded.watermark, stopped_at=excluded.stopped_at, stop_reason=excluded.stop_reason",
+        "INSERT INTO fs_collector_state(collector, last_run_at, watermark)
+         VALUES(?,?,?) ON CONFLICT(collector) DO UPDATE SET last_run_at=excluded.last_run_at,
+         watermark=excluded.watermark",
     )
     .bind(collector)
     .bind(s.last_run_at)
     .bind(s.watermark)
-    .bind(s.stopped_at)
-    .bind(&s.stop_reason)
     .execute(store.pool())
     .await?;
     Ok(())
@@ -223,32 +216,69 @@ pub async fn collect_finished(
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HltvFetchError {
-    /// A challenge, 403 or 429: stop all HLTV requests.
-    #[error("HLTV refused the request: {0}")]
+    /// A challenge, 403 or 429, or a stop already open: no HLTV request
+    /// until the operator clears it.
+    #[error("HLTV stopped: {0}")]
     Stopped(String),
     /// The client's daily budget is spent: try again another day.
     #[error("HLTV request budget spent")]
     Budget,
     #[error("HLTV page not found")]
     NotFound,
-    #[error("HLTV transport: {0}")]
+    #[error("HLTV page not read: {0}")]
     Transport(String),
 }
 
-/// HLTV pages by path (`/matches`, `/matches/<id>/<slug>`, `/ranking/teams`).
-/// Production: the shared impersonating client of ticket #68 (budget,
-/// concurrency and its own stop rule). Tests: saved pages.
+/// HLTV pages by path (`/matches/<id>/<slug>`, `/ranking/teams`).
 #[async_trait::async_trait]
 pub trait HltvPageSource: Send + Sync {
     async fn get(&self, path: &str) -> Result<String, HltvFetchError>;
+    /// The open stop, if any: a run with one sends nothing.
+    async fn open_stop(&self) -> Result<Option<String>, HltvFetchError>;
+}
+
+/// `HltvPageSource` over the shared guarded client (path policy, budget,
+/// pacing, persisted stop rule and operator alert of ticket #68).
+pub struct GuardedPages {
+    client: std::sync::Arc<hltv_client::GuardedClient>,
+    origin: String,
+}
+impl GuardedPages {
+    /// `origin`: `https://www.hltv.org` in production.
+    pub fn new(client: std::sync::Arc<hltv_client::GuardedClient>, origin: &str) -> Self {
+        Self {
+            client,
+            origin: origin.trim_end_matches('/').to_owned(),
+        }
+    }
+}
+#[async_trait::async_trait]
+impl HltvPageSource for GuardedPages {
+    async fn get(&self, path: &str) -> Result<String, HltvFetchError> {
+        use hltv_client::GuardError;
+        match self.client.fetch(&format!("{}{path}", self.origin)).await {
+            Ok(page) if page.status == 200 => Ok(page.body),
+            Ok(page) if page.status == 404 => Err(HltvFetchError::NotFound),
+            Ok(page) => Err(HltvFetchError::Transport(format!("HTTP {}", page.status))),
+            Err(GuardError::Stopped(stop)) => Err(HltvFetchError::Stopped(stop.to_string())),
+            Err(GuardError::BudgetExhausted { .. }) => Err(HltvFetchError::Budget),
+            // The guard fails closed without its store: so does the collector.
+            Err(GuardError::Store(e)) => Err(HltvFetchError::Stopped(e.to_string())),
+            Err(e) => Err(HltvFetchError::Transport(e.to_string())),
+        }
+    }
+    async fn open_stop(&self) -> Result<Option<String>, HltvFetchError> {
+        match self.client.status().await {
+            Ok(status) => Ok(status.stop.map(|s| s.to_string())),
+            Err(e) => Err(HltvFetchError::Stopped(e.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct HltvSettings {
     /// Requests per run, at most.
     pub max_requests: u32,
-    /// Minimum time between two listing reads.
-    pub listing_interval: Timestamp,
     /// A ranking is read when the newest stored week is older than this,
     /// at most once per `ranking_retry`.
     pub ranking_age: Timestamp,
@@ -264,7 +294,6 @@ impl Default for HltvSettings {
     fn default() -> Self {
         Self {
             max_requests: 40,
-            listing_interval: 6 * HOUR,
             ranking_age: 7 * DAY,
             ranking_retry: DAY,
             pre_lead: 2 * HOUR,
@@ -287,24 +316,11 @@ pub struct HltvReport {
     pub budget_spent: bool,
 }
 
-pub const HLTV: &str = "hltv";
 const RANKING: &str = "hltv-ranking";
-const LISTING: &str = "hltv-listing";
-
-/// Clears a persisted HLTV stop (operator action).
-pub async fn clear_hltv_stop(store: &SqliteFeatureStore) -> Result<bool, StoreError> {
-    let mut s = state(store, HLTV).await?;
-    let was = s.stopped_at.is_some();
-    s.stopped_at = None;
-    s.stop_reason = None;
-    save_state(store, HLTV, &s).await?;
-    Ok(was)
-}
+const LIQUIPEDIA: &str = "hltv-targets-liquipedia";
 
 struct Guarded<'a> {
     source: &'a dyn HltvPageSource,
-    store: &'a SqliteFeatureStore,
-    now: Timestamp,
     report: &'a mut HltvReport,
     max: u32,
 }
@@ -316,40 +332,66 @@ enum Fetch {
     Halt,
 }
 impl Guarded<'_> {
-    async fn get(&mut self, path: &str) -> Result<Fetch, StoreError> {
+    async fn get(&mut self, path: &str) -> Fetch {
         if self.report.requests >= self.max {
-            return Ok(Fetch::Halt);
-        }
-        if !(path == "/matches" || path.starts_with("/matches/") || path == "/ranking/teams") {
-            warn!(
-                path,
-                "refusing an HLTV path outside /matches and /ranking/teams"
-            );
-            return Ok(Fetch::Failed);
+            return Fetch::Halt;
         }
         self.report.requests += 1;
-        let stop = match self.source.get(path).await {
-            Ok(body) if is_cloudflare_challenge(200, None, &body) => "challenge page".to_owned(),
-            Ok(body) => return Ok(Fetch::Page(body)),
-            Err(HltvFetchError::Stopped(reason)) => reason,
+        match self.source.get(path).await {
+            // Whatever the source, a challenge page is never read.
+            Ok(body) if is_cloudflare_challenge(200, None, &body) => {
+                tracing::error!(path, "HLTV challenge page: HLTV collection halted");
+                self.report.stopped = Some(format!("{path}: challenge page"));
+                Fetch::Halt
+            }
+            Ok(body) => Fetch::Page(body),
+            Err(HltvFetchError::Stopped(reason)) => {
+                self.report.stopped = Some(reason);
+                Fetch::Halt
+            }
             Err(HltvFetchError::Budget) => {
                 self.report.budget_spent = true;
-                return Ok(Fetch::Halt);
+                Fetch::Halt
             }
-            Err(HltvFetchError::NotFound) => return Ok(Fetch::NotFound),
+            Err(HltvFetchError::NotFound) => Fetch::NotFound,
             Err(e @ HltvFetchError::Transport(_)) => {
                 warn!(path, error = %e, "HLTV page not read");
-                return Ok(Fetch::Failed);
+                Fetch::Failed
             }
-        };
-        let mut s = state(self.store, HLTV).await?;
-        s.stopped_at = Some(self.now);
-        s.stop_reason = Some(format!("{path}: {stop}"));
-        save_state(self.store, HLTV, &s).await?;
-        tracing::error!(path, reason = %stop, "HLTV stop rule: all HLTV collection stopped until the operator clears it");
-        self.report.stopped = s.stop_reason;
-        Ok(Fetch::Halt)
+        }
     }
+}
+
+static HLTV_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\|\s*hltv\s*=\s*(\d+)").unwrap());
+
+/// HLTV match ids named by the Liquipedia revisions the context adapter
+/// saved (`raw_feed_snapshots`, `liquipedia:revision:*`) since the last scan.
+async fn liquipedia_targets(store: &SqliteFeatureStore, now: Timestamp) -> Result<u64, StoreError> {
+    let mut scan = state(store, LIQUIPEDIA).await?;
+    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, payload FROM raw_feed_snapshots
+         WHERE source LIKE 'liquipedia:revision:%' AND id > ? ORDER BY id",
+    )
+    .bind(scan.watermark.unwrap_or(0))
+    .fetch_all(store.pool())
+    .await?;
+    let mut ids = vec![];
+    for (id, payload) in &rows {
+        let text = String::from_utf8_lossy(payload);
+        ids.extend(
+            HLTV_ID
+                .captures_iter(&text)
+                .filter_map(|c| c[1].parse::<i64>().ok()),
+        );
+        scan.watermark = Some(*id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let added = add_targets(store, &ids, "liquipedia", now).await?;
+    scan.last_run_at = Some(now);
+    save_state(store, LIQUIPEDIA, &scan).await?;
+    Ok(added)
 }
 
 fn lan_of(pre: &Value) -> Option<bool> {
@@ -395,16 +437,18 @@ pub async fn collect_hltv(
     settings: &HltvSettings,
 ) -> Result<HltvReport, CollectError> {
     let mut report = HltvReport::default();
-    let stop = state(store, HLTV).await?;
-    if let Some(reason) = stop.stop_reason.filter(|_| stop.stopped_at.is_some()) {
-        warn!(%reason, "HLTV collection is stopped; clear the stop to resume");
+    let stop = match source.open_stop().await {
+        Ok(stop) => stop,
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(reason) = stop {
+        warn!(%reason, "HLTV collection is stopped; `kallbet-ai hltv clear-stop` resumes it");
         report.stopped = Some(reason);
         return Ok(report);
     }
+    report.targets_added += liquipedia_targets(store, now).await?;
     let mut http = Guarded {
         source,
-        store,
-        now,
         report: &mut report,
         max: settings.max_requests,
     };
@@ -421,7 +465,7 @@ pub async fn collect_hltv(
             .last_run_at
             .is_none_or(|l| now - l >= settings.ranking_retry)
     {
-        match http.get("/ranking/teams").await? {
+        match http.get("/ranking/teams").await {
             Fetch::Halt => return Ok(report),
             Fetch::Page(html) => match parse_ranking(&html) {
                 Ok(page) => {
@@ -440,24 +484,6 @@ pub async fn collect_hltv(
         save_state(store, RANKING, &ranking).await?;
     }
 
-    // Targets from the listing.
-    let mut listing = state(store, LISTING).await?;
-    if listing
-        .last_run_at
-        .is_none_or(|l| now - l >= settings.listing_interval)
-    {
-        match http.get("/matches").await? {
-            Fetch::Halt => return Ok(report),
-            Fetch::Page(html) => {
-                http.report.targets_added +=
-                    add_targets(store, &listed_match_ids(&html), "listing", now).await?;
-            }
-            Fetch::NotFound | Fetch::Failed => {}
-        }
-        listing.last_run_at = Some(now);
-        save_state(store, LISTING, &listing).await?;
-    }
-
     // Due targets: a pre-match view before the start, the record after it.
     let due: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT hltv_match_id, attempts FROM fs_hltv_targets
@@ -469,7 +495,7 @@ pub async fn collect_hltv(
     .map_err(StoreError::from)?;
     for (hid, attempts) in due {
         let path = format!("/matches/{hid}/match");
-        let html = match http.get(&path).await? {
+        let html = match http.get(&path).await {
             Fetch::Halt => break,
             Fetch::Page(html) => html,
             Fetch::NotFound => {

@@ -141,7 +141,7 @@ CREATE TABLE fs_observations (
 -- HLTV match pages still to collect (upcoming listing, past-matches links).
 CREATE TABLE fs_hltv_targets (
     hltv_match_id INTEGER PRIMARY KEY,
-    source TEXT NOT NULL,                   -- listing | linked | archive
+    source TEXT NOT NULL,                   -- liquipedia | linked
     discovered_at INTEGER NOT NULL,
     due_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -149,13 +149,12 @@ CREATE TABLE fs_hltv_targets (
     done_at INTEGER                         -- the finished record was stored
 );
 
--- Collector bookkeeping: last run, watermark, HLTV stop state.
+-- Collector bookkeeping: last run and watermark. The HLTV stop is the shared
+-- client's (`hltv_stops`, 6800_hltv_guard.sql), not kept here.
 CREATE TABLE fs_collector_state (
     collector TEXT PRIMARY KEY,
     last_run_at INTEGER,
-    watermark INTEGER,
-    stopped_at INTEGER,
-    stop_reason TEXT
+    watermark INTEGER
 );
 
 -- Bumped by every write, so readers can cache the parsed history.

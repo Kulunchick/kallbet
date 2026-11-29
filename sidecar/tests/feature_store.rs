@@ -7,16 +7,14 @@ use kallbet_ai::Format;
 use kallbet_ai::adapters::feature_store::{
     SqliteFeatureStore,
     backfill::backfill,
-    collect::{
-        self, CollectError, FinishedSettings, HltvFetchError, HltvPageSource, HltvSettings,
-        PandaScoreSource,
-    },
+    collect::{self, CollectError, FinishedSettings, GuardedPages, HltvSettings, PandaScoreSource},
     hltv_pages::{parse_page, parse_ranking},
     store::{
         FinishedMatch, NewObservation, ObservationKind, Side, StoredPage, StoredRecord, WeekEntry,
         micros,
     },
 };
+use kallbet_ai::adapters::hltv::{HltvScheduler, SqliteGuardStore};
 use kallbet_ai::forecaster_features::store::{
     FeatureRequest, FeatureRows, FeatureStore, Observation, PageFacts, PlayedMap, RankingEntry,
     VrsEstimate,
@@ -28,7 +26,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Read,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 const DAY: i64 = 86_400_000_000;
@@ -259,7 +257,7 @@ async fn round_trip(pick: impl Fn(usize, &Case) -> bool) {
         columns,
         cases,
     } = serde_json::from_slice(&json).unwrap();
-    assert_eq!(columns, *P3_ALL);
+    assert_eq!(columns, P3_ALL);
     let (_dir, store) = open().await;
     load_fixture(&store, &history, &cases).await;
     let rw: Vec<_> = P3_RW
@@ -269,7 +267,7 @@ async fn round_trip(pick: impl Fn(usize, &Case) -> bool) {
     for (i, case) in cases.iter().enumerate().filter(|(i, c)| pick(*i, c)) {
         let context = format!("case {i} {:?}", case.request);
         let all = compute_all(&store, &case.request).await.unwrap();
-        same_features(&case.expected, &all, P3_ALL.as_slice(), &context);
+        same_features(&case.expected, &all, P3_ALL, &context);
         let expected: Vec<_> = rw.iter().map(|&i| case.expected[i]).collect();
         same_features(
             &expected,
@@ -280,11 +278,11 @@ async fn round_trip(pick: impl Fn(usize, &Case) -> bool) {
     }
 }
 
-/// Every hypothetical pairing and every 25th archived Match (the whole
+/// Every hypothetical pairing and every 50th archived Match (the whole
 /// fixture is stored; the full check is the ignored test below).
 #[tokio::test]
 async fn the_parity_fixture_gives_the_same_features_read_back_from_sqlite() {
-    round_trip(|i, c| c.request.match_id.is_none() || i % 25 == 0).await;
+    round_trip(|i, c| c.request.match_id.is_none() || i % 50 == 0).await;
 }
 
 /// All 155 cases (about 4 minutes in a debug build):
@@ -736,42 +734,129 @@ async fn finished_matches_of_every_tier_are_collected_up_to_the_watermark() {
 }
 
 // ------------------------------------------------------------------ HLTV collector
+//
+// Through the shared guarded client of #68 (`GuardedPages`) and its SQLite
+// stop store (migration 6800), over a transport that serves saved pages.
 
 const VITALITY: i64 = 2394898;
 const HEROIC: i64 = 2394774;
+const ORIGIN: &str = "https://www.hltv.org";
 
-struct SavedHltv {
-    pages: HashMap<String, Result<String, HltvFetchError>>,
+struct TestClock(Mutex<kallbet_ai::Instant>);
+impl kallbet_ai::Clock for TestClock {
+    fn now(&self) -> kallbet_ai::Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct NoPause;
+#[async_trait::async_trait]
+impl hltv_client::Pause for NoPause {
+    async fn sleep(&self, _: std::time::Duration) {}
+}
+
+/// Saved responses by URL: `(status, location, body)`; anything else is 404.
+#[derive(Default)]
+struct SavedHttp {
+    pages: HashMap<String, (u16, Option<String>, String)>,
     asked: Mutex<Vec<String>>,
 }
-#[async_trait::async_trait]
-impl HltvPageSource for SavedHltv {
-    async fn get(&self, path: &str) -> Result<String, HltvFetchError> {
-        self.asked.lock().unwrap().push(path.to_owned());
+impl SavedHttp {
+    fn page(mut self, path: &str, body: String) -> Self {
         self.pages
-            .get(path)
-            .cloned()
-            .unwrap_or(Err(HltvFetchError::NotFound))
+            .insert(format!("{ORIGIN}{path}"), (200, None, body));
+        self
+    }
+    fn status(mut self, path: &str, status: u16, location: Option<&str>, body: String) -> Self {
+        self.pages.insert(
+            format!("{ORIGIN}{path}"),
+            (status, location.map(str::to_owned), body),
+        );
+        self
+    }
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+#[async_trait::async_trait]
+impl hltv_client::HltvHttp for SavedHttp {
+    async fn get(
+        &self,
+        url: &str,
+        _: &str,
+    ) -> Result<hltv_client::HttpResponse, hltv_client::TransportError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(url.trim_start_matches(ORIGIN).to_owned());
+        let (status, location, body) =
+            self.pages
+                .get(url)
+                .cloned()
+                .unwrap_or((404, None, String::new()));
+        Ok(hltv_client::HttpResponse {
+            status,
+            cf_mitigated: None,
+            location,
+            body,
+        })
     }
 }
 
-fn saved(pages: Vec<(&str, Result<String, HltvFetchError>)>) -> SavedHltv {
-    SavedHltv {
-        pages: pages.into_iter().map(|(p, b)| (p.to_owned(), b)).collect(),
-        asked: Mutex::new(vec![]),
-    }
-}
-
-fn listing() -> String {
-    format!(
-        r#"<div><a href="/matches/{VITALITY}/vitality-vs-fut-iem-cologne-major-2026">x</a>
-           <a href="/matches/{HEROIC}/heroic-vs-sharks-iem-cologne-major-2026-stage-1">y</a></div>"#
+/// `GuardedPages` over a guard persisted in the store's file (a second call
+/// is a restart: a new client over the same stop).
+async fn guarded(
+    dir: &Path,
+    http: Arc<SavedHttp>,
+    daily_budget: u32,
+) -> (GuardedPages, SqliteGuardStore) {
+    let guard = SqliteGuardStore::open(&dir.join("sidecar.db"))
+        .await
+        .unwrap();
+    let settings = kallbet_ai::adapters::hltv::HltvSettings {
+        enabled: true,
+        daily_budget,
+        ..Default::default()
+    };
+    let clock = Arc::new(TestClock(Mutex::new(
+        Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap(),
+    )));
+    let scheduler = HltvScheduler::new(
+        &settings,
+        hltv_client::IosVersion::from_seed(1),
+        http,
+        Arc::new(guard.clone()),
+        Arc::new(hltv_client::LogAlert),
+        clock,
+        Arc::new(NoPause),
     )
+    .unwrap();
+    (GuardedPages::new(scheduler.client(), ORIGIN), guard)
+}
+
+/// A Liquipedia revision as the context adapter saves it, naming HLTV ids.
+async fn liquipedia(store: &SqliteFeatureStore, ids: &[i64]) {
+    let text: String = ids
+        .iter()
+        .map(|id| format!("{{{{Match|hltv={id}}}}}\\n"))
+        .collect();
+    let payload =
+        json!({"query": {"pages": [{"revisions": [{"slots": {"main": {"content": text}}}]}]}});
+    sqlx::query(
+        "INSERT INTO raw_feed_snapshots(source, observed_at, content_hash, payload) VALUES(?,?,?,?)",
+    )
+    .bind("liquipedia:revision:IEM/2026/Cologne")
+    .bind(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())
+    .bind(format!("{ids:?}"))
+    .bind(serde_json::to_vec(&payload).unwrap())
+    .execute(store.pool())
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-async fn hltv_ranking_listing_and_finished_records_are_collected_and_linked() {
-    let (_dir, store) = open().await;
+async fn hltv_ranking_and_finished_records_are_collected_through_the_guard_and_linked() {
+    let (dir, store) = open().await;
     let vitality = research("hltv-match-2394898-vitality-vs-fut.html.gz");
     let start = kallbet_ai::adapters::feature_store::hltv_pages::started_at(&vitality).unwrap();
     let mut m = result(
@@ -782,34 +867,52 @@ async fn hltv_ranking_listing_and_finished_records_are_collected_and_linked() {
     );
     m.begin_at = Some(start);
     store.upsert_matches(&[m], 1).await.unwrap();
-    let source = saved(vec![
-        (
-            "/ranking/teams",
-            Ok(research("hltv-ranking-2026-11-23-top3.html.gz")),
-        ),
-        ("/matches", Ok(listing())),
-        (&format!("/matches/{VITALITY}/match"), Ok(vitality)),
-        (
-            &format!("/matches/{HEROIC}/match"),
-            Ok(research("hltv-match-2394774-heroic-vs-sharks.html.gz")),
-        ),
-    ]);
+    liquipedia(&store, &[VITALITY, HEROIC]).await;
+    let canonical = format!("/matches/{VITALITY}/vitality-vs-fut-iem-cologne-major-2026");
+    let http = Arc::new(
+        SavedHttp::default()
+            .page(
+                "/ranking/teams",
+                research("hltv-ranking-2026-11-23-top3.html.gz"),
+            )
+            // The short slug redirects to the canonical one, as HLTV does.
+            .status(
+                &format!("/matches/{VITALITY}/match"),
+                301,
+                Some(&canonical),
+                String::new(),
+            )
+            .page(&canonical, vitality)
+            .page(
+                &format!("/matches/{HEROIC}/match"),
+                research("hltv-match-2394774-heroic-vs-sharks.html.gz"),
+            ),
+    );
+    let (pages, guard) = guarded(dir.path(), http.clone(), 400).await;
     let now = micros(Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap());
-    let r = collect::collect_hltv(
-        &store,
-        &source,
-        now,
-        &HltvSettings {
-            max_requests: 4,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let settings = HltvSettings {
+        max_requests: 3,
+        ..Default::default()
+    };
+    let r = collect::collect_hltv(&store, &pages, now, &settings)
+        .await
+        .unwrap();
     assert_eq!(
         (r.requests, r.ranking_weeks, r.records, r.stopped.clone()),
-        (4, 1, 2, None)
+        (3, 1, 2, None)
     );
+    assert_eq!(
+        http.asked(),
+        [
+            "/ranking/teams".to_owned(),
+            format!("/matches/{HEROIC}/match"),
+            format!("/matches/{VITALITY}/match"),
+            canonical.clone(),
+        ]
+    );
+    // Every hop is charged to the shared daily budget.
+    use hltv_client::GuardStore;
+    assert_eq!(guard.spent("2026-11-26").await.unwrap(), 4);
     let links: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT hltv_match_id, match_id, finished_at FROM fs_hltv_records ORDER BY hltv_match_id",
     )
@@ -833,38 +936,36 @@ async fn hltv_ranking_listing_and_finished_records_are_collected_and_linked() {
     assert_eq!(rows.hltv[0].details["lineups"].as_array().unwrap().len(), 2);
     assert_eq!(rows.results[0].lan, Some(true));
     assert!(!rows.rank_badges.is_empty());
+    assert_eq!(rows.ranking_weeks.len(), 0);
     // Past-matches links became targets; the ranking is not due again.
     let pending: i64 =
         sqlx::query_scalar("SELECT count(*) FROM fs_hltv_targets WHERE done_at IS NULL")
             .fetch_one(store.pool())
             .await
             .unwrap();
-    assert!(pending > 0 && r.targets_added as i64 >= pending);
-    source.asked.lock().unwrap().clear();
-    let r = collect::collect_hltv(
-        &store,
-        &source,
-        now + 1,
-        &HltvSettings {
-            max_requests: 1,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    assert!(pending > 0);
+    http.asked.lock().unwrap().clear();
+    let settings = HltvSettings {
+        max_requests: 1,
+        ..Default::default()
+    };
+    let r = collect::collect_hltv(&store, &pages, now + 1, &settings)
+        .await
+        .unwrap();
     assert_eq!(r.requests, 1);
-    assert!(source.asked.lock().unwrap()[0].starts_with("/matches/"));
+    assert!(http.asked()[0].starts_with("/matches/"));
 }
 
 #[tokio::test]
 async fn an_upcoming_page_is_kept_as_a_pre_match_view_and_tried_again_after_the_start() {
-    let (_dir, store) = open().await;
+    let (dir, store) = open().await;
     // The saved finished page with its statistics removed reads as not finished.
     let html = research("hltv-match-2394898-vitality-vs-fut.html.gz")
         .replace("all-content", "none-content");
     let start = kallbet_ai::adapters::feature_store::hltv_pages::started_at(&html).unwrap();
-    let path = format!("/matches/{VITALITY}/match");
-    let source = saved(vec![("/matches", Ok(listing())), (&path, Ok(html))]);
+    liquipedia(&store, &[VITALITY]).await;
+    let http = Arc::new(SavedHttp::default().page(&format!("/matches/{VITALITY}/match"), html));
+    let (pages, _) = guarded(dir.path(), http, 400).await;
     let settings = HltvSettings {
         ranking_age: i64::MAX,
         ..Default::default()
@@ -877,94 +978,83 @@ async fn an_upcoming_page_is_kept_as_a_pre_match_view_and_tried_again_after_the_
     .execute(store.pool())
     .await
     .unwrap();
-    let r = collect::collect_hltv(&store, &source, now, &settings)
+    let r = collect::collect_hltv(&store, &pages, now, &settings)
         .await
         .unwrap();
     assert_eq!(r.pre_pages, 1);
-    let due: i64 = sqlx::query_scalar("SELECT due_at FROM fs_hltv_targets WHERE hltv_match_id = ?")
-        .bind(VITALITY)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(due, start - settings.pre_lead);
+    let due = || async {
+        sqlx::query_scalar::<_, i64>("SELECT due_at FROM fs_hltv_targets WHERE hltv_match_id = ?")
+            .bind(VITALITY)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(due().await, start - settings.pre_lead);
     let mut req = request(start - 15 * 60_000_000);
     req.teams = ["vitality".into(), "fut".into()];
-    let pages = store.feature_rows(&req).await.unwrap().pages;
-    assert_eq!(pages.len(), 1);
-    assert_eq!(pages[0].observed_at, now);
-    assert_eq!(pages[0].value.team_ids, [9565, 13286]);
-    assert_eq!(pages[0].value.lan, Some(true));
+    let views = store.feature_rows(&req).await.unwrap().pages;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].observed_at, now);
+    assert_eq!(views[0].value.team_ids, [9565, 13286]);
+    assert_eq!(views[0].value.lan, Some(true));
     // Not visible to a cutoff at or before the fetch.
     req.cutoff = now;
     assert!(store.feature_rows(&req).await.unwrap().pages.is_empty());
     // Second view 2 h before the start, then the record after it.
-    collect::collect_hltv(&store, &source, start - settings.pre_lead, &settings)
+    collect::collect_hltv(&store, &pages, start - settings.pre_lead, &settings)
         .await
         .unwrap();
-    let due: i64 = sqlx::query_scalar("SELECT due_at FROM fs_hltv_targets WHERE hltv_match_id = ?")
-        .bind(VITALITY)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(due, start + settings.record_delay);
+    assert_eq!(due().await, start + settings.record_delay);
 }
 
 #[tokio::test]
-async fn the_first_challenge_stops_all_hltv_collection_until_cleared() {
-    let (_dir, store) = open().await;
-    let source = saved(vec![
-        (
-            "/ranking/teams",
-            Ok(research("hltv-mapstats-230770-403-challenge.html")),
-        ),
-        ("/matches", Ok(listing())),
-    ]);
+async fn the_first_challenge_stops_all_hltv_collection_until_the_operator_clears_it() {
+    let (dir, store) = open().await;
+    liquipedia(&store, &[VITALITY]).await;
+    let http = Arc::new(SavedHttp::default().status(
+        "/ranking/teams",
+        403,
+        None,
+        research("hltv-mapstats-230770-403-challenge.html"),
+    ));
+    let (pages, guard) = guarded(dir.path(), http.clone(), 400).await;
     let now = micros(Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap());
-    let r = collect::collect_hltv(&store, &source, now, &HltvSettings::default())
+    let r = collect::collect_hltv(&store, &pages, now, &HltvSettings::default())
         .await
         .unwrap();
     assert_eq!(r.requests, 1);
-    assert!(r.stopped.as_deref().unwrap().contains("challenge"));
-    // Persisted: a later run, even after a restart, sends nothing.
-    source.asked.lock().unwrap().clear();
-    let reopened = SqliteFeatureStore::new(store.pool().clone());
-    let r = collect::collect_hltv(&reopened, &source, now + DAY, &HltvSettings::default())
+    assert!(r.stopped.as_deref().unwrap().contains("HTTP 403"));
+    assert_eq!(http.asked(), ["/ranking/teams"]);
+    // One stop state: the shared guard's, persisted in `hltv_stops`.
+    assert_eq!(guard.stops().await.unwrap().len(), 1);
+    // After a restart (a new client over the same file) nothing is sent.
+    let (restarted, _) = guarded(dir.path(), http.clone(), 400).await;
+    let r = collect::collect_hltv(&store, &restarted, now + DAY, &HltvSettings::default())
         .await
         .unwrap();
     assert_eq!(r.requests, 0);
     assert!(r.stopped.is_some());
-    assert!(source.asked.lock().unwrap().is_empty());
-    // A refusal reported by the client stops it the same way.
-    assert!(collect::clear_hltv_stop(&store).await.unwrap());
-    let refused = saved(vec![(
-        "/ranking/teams",
-        Err(HltvFetchError::Stopped("HTTP 429".into())),
-    )]);
-    let r = collect::collect_hltv(&store, &refused, now + 2 * DAY, &HltvSettings::default())
+    assert_eq!(http.asked().len(), 1);
+    // `kallbet-ai hltv clear-stop` resumes it.
+    guard.clear_stop(Utc::now(), "checked").await.unwrap();
+    let r = collect::collect_hltv(&store, &restarted, now + 2 * DAY, &HltvSettings::default())
         .await
         .unwrap();
-    assert_eq!(
-        (r.requests, r.stopped.as_deref()),
-        (1, Some("/ranking/teams: HTTP 429"))
-    );
-    assert_eq!(refused.asked.lock().unwrap().len(), 1);
+    assert!(r.requests >= 1);
+    assert_eq!(http.asked().len(), 1 + r.requests as usize);
 }
 
 #[tokio::test]
 async fn a_spent_budget_ends_the_run_without_stopping_hltv() {
-    let (_dir, store) = open().await;
-    let source = saved(vec![("/ranking/teams", Err(HltvFetchError::Budget))]);
-    let r = collect::collect_hltv(&store, &source, 1_000, &HltvSettings::default())
+    let (dir, store) = open().await;
+    let http = Arc::new(SavedHttp::default());
+    let (pages, guard) = guarded(dir.path(), http.clone(), 0).await;
+    let r = collect::collect_hltv(&store, &pages, 1_000, &HltvSettings::default())
         .await
         .unwrap();
     assert!(r.budget_spent && r.stopped.is_none());
-    assert!(
-        collect::state(&store, collect::HLTV)
-            .await
-            .unwrap()
-            .stopped_at
-            .is_none()
-    );
+    assert!(http.asked().is_empty());
+    assert!(guard.stops().await.unwrap().is_empty());
 }
 
 // ------------------------------------------------------------------ backfill

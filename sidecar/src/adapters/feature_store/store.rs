@@ -11,11 +11,17 @@ use crate::forecaster_features::store::{
 use crate::team_names::team_key;
 use crate::{Format, HARD_LOCK_LEAD};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool, sqlite::SqliteConnectOptions};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteConnectOptions};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 const HOUR: i64 = 3_600_000_000;
+/// Rows per multi-row statement (under SQLite's bound-parameter limit).
+const CHUNK: usize = 500;
 /// HLTV records link to the PandaScore Match of the same pair nearest in start, within 6 h.
 pub const LINK_WINDOW: i64 = 6 * HOUR;
 
@@ -186,16 +192,30 @@ impl SqliteFeatureStore {
         Ok(())
     }
 
-    async fn exists(
+    async fn count(tx: &mut sqlx::SqliteConnection, sql: &'static str) -> Result<u64, StoreError> {
+        Ok(sqlx::query_scalar::<_, i64>(sql)
+            .fetch_one(&mut *tx)
+            .await? as u64)
+    }
+
+    /// Ids of `ids` that `sql` (`SELECT <id> FROM <table> WHERE <id> IN `) finds.
+    async fn found(
         tx: &mut sqlx::SqliteConnection,
         sql: &'static str,
-        binds: &[i64],
-    ) -> Result<bool, StoreError> {
-        let mut q = sqlx::query_scalar::<_, i64>(sql);
-        for b in binds {
-            q = q.bind(*b);
+        ids: &[i64],
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        let mut out = vec![];
+        for chunk in ids.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(sql);
+            q.push("(");
+            let mut list = q.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            q.push(")");
+            out.extend(q.build_query_as::<(i64, i64)>().fetch_all(&mut *tx).await?);
         }
-        Ok(q.fetch_optional(&mut *tx).await?.is_some())
+        Ok(out)
     }
 
     pub async fn upsert_matches(
@@ -203,148 +223,193 @@ impl SqliteFeatureStore {
         rows: &[FinishedMatch],
         fetched_at: Timestamp,
     ) -> Result<Upsert, StoreError> {
-        let mut out = Upsert::default();
         let mut tx = self.db.begin().await?;
-        for m in rows {
-            let new = !Self::exists(
-                &mut tx,
-                "SELECT 1 FROM fs_matches WHERE match_id = ?",
-                &[m.match_id],
-            )
-            .await?;
-            sqlx::query(
+        let before = Self::count(&mut tx, "SELECT count(*) FROM fs_matches").await?;
+        for chunk in rows.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO fs_matches(match_id, tournament_id, serie_id, tier, team_a_id, team_a, team_a_key,
                     team_b_id, team_b, team_b_key, format, scheduled_at, begin_at, cutoff, a_won, score_a, score_b,
-                    finished_at, fetched_at)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                 ON CONFLICT(match_id) DO UPDATE SET tournament_id=excluded.tournament_id,
+                    finished_at, fetched_at) ",
+            );
+            q.push_values(chunk, |mut b, m| {
+                b.push_bind(m.match_id)
+                    .push_bind(m.tournament_id)
+                    .push_bind(m.serie_id)
+                    .push_bind(m.tier.clone())
+                    .push_bind(m.teams[0].id)
+                    .push_bind(m.teams[0].name.clone())
+                    .push_bind(m.teams[0].key.clone())
+                    .push_bind(m.teams[1].id)
+                    .push_bind(m.teams[1].name.clone())
+                    .push_bind(m.teams[1].key.clone())
+                    .push_bind(m.format.map(format_name))
+                    .push_bind(m.scheduled_at)
+                    .push_bind(m.begin_at)
+                    .push_bind(m.cutoff)
+                    .push_bind(m.a_won)
+                    .push_bind(m.scores.map(|s| s[0]))
+                    .push_bind(m.scores.map(|s| s[1]))
+                    .push_bind(m.finished_at)
+                    .push_bind(fetched_at);
+            });
+            q.push(
+                " ON CONFLICT(match_id) DO UPDATE SET tournament_id=excluded.tournament_id,
                     serie_id=excluded.serie_id, tier=excluded.tier, team_a_id=excluded.team_a_id,
                     team_a=excluded.team_a, team_a_key=excluded.team_a_key, team_b_id=excluded.team_b_id,
                     team_b=excluded.team_b, team_b_key=excluded.team_b_key, format=excluded.format,
                     scheduled_at=excluded.scheduled_at, begin_at=excluded.begin_at, cutoff=excluded.cutoff,
                     a_won=excluded.a_won, score_a=excluded.score_a, score_b=excluded.score_b,
                     finished_at=excluded.finished_at, fetched_at=excluded.fetched_at",
-            )
-            .bind(m.match_id)
-            .bind(m.tournament_id)
-            .bind(m.serie_id)
-            .bind(&m.tier)
-            .bind(m.teams[0].id)
-            .bind(&m.teams[0].name)
-            .bind(&m.teams[0].key)
-            .bind(m.teams[1].id)
-            .bind(&m.teams[1].name)
-            .bind(&m.teams[1].key)
-            .bind(m.format.map(format_name))
-            .bind(m.scheduled_at)
-            .bind(m.begin_at)
-            .bind(m.cutoff)
-            .bind(m.a_won)
-            .bind(m.scores.map(|s| s[0]))
-            .bind(m.scores.map(|s| s[1]))
-            .bind(m.finished_at)
-            .bind(fetched_at)
-            .execute(&mut *tx)
-            .await?;
-            out.add(new);
+            );
+            q.build().execute(&mut *tx).await?;
         }
+        let inserted = Self::count(&mut tx, "SELECT count(*) FROM fs_matches").await? - before;
         self.bump(&mut tx).await?;
         tx.commit().await?;
-        Ok(out)
+        Ok(Upsert {
+            inserted,
+            updated: rows.len() as u64 - inserted,
+        })
     }
 
-    /// Stores a record and its played maps. A record linking to a Match that
-    /// another record already holds stays unlinked (the first one wins).
-    /// Stores records, each with the time it was fetched.
+    /// Stores records, each with the time it was fetched, and their played
+    /// maps. A record linking to a Match that another record already holds
+    /// stays unlinked (the first one wins).
     pub async fn upsert_records(
         &self,
         records: &[(StoredRecord, Timestamp)],
     ) -> Result<Upsert, StoreError> {
-        let mut out = Upsert::default();
         let mut tx = self.db.begin().await?;
-        for (r, fetched_at) in records {
-            out.add(Self::upsert_record(&mut tx, r, *fetched_at).await?);
-        }
-        self.bump(&mut tx).await?;
-        tx.commit().await?;
-        Ok(out)
-    }
-
-    async fn upsert_record(
-        tx: &mut sqlx::SqliteConnection,
-        r: &StoredRecord,
-        fetched_at: Timestamp,
-    ) -> Result<bool, StoreError> {
-        let new = !Self::exists(
-            &mut *tx,
-            "SELECT 1 FROM fs_hltv_records WHERE hltv_match_id = ?",
-            &[r.hltv_match_id],
+        let ids: Vec<i64> = records.iter().map(|(r, _)| r.hltv_match_id).collect();
+        let existing: HashSet<i64> = Self::found(
+            &mut tx,
+            "SELECT hltv_match_id, hltv_match_id FROM fs_hltv_records WHERE hltv_match_id IN ",
+            &ids,
         )
-        .await?;
-        let mut match_id = r.match_id;
-        if let Some(id) = match_id
-            && Self::exists(
-                &mut *tx,
-                "SELECT 1 FROM fs_hltv_records WHERE match_id = ? AND hltv_match_id <> ?",
-                &[id, r.hltv_match_id],
-            )
-            .await?
-        {
-            match_id = None;
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+        let claims: Vec<i64> = records.iter().filter_map(|(r, _)| r.match_id).collect();
+        let mut holder: HashMap<i64, i64> = Self::found(
+            &mut tx,
+            "SELECT match_id, hltv_match_id FROM fs_hltv_records WHERE match_id IN ",
+            &claims,
+        )
+        .await?
+        .into_iter()
+        .collect();
+        let links: Vec<Option<i64>> = records
+            .iter()
+            .map(|(r, _)| {
+                let id = r.match_id?;
+                match holder.get(&id) {
+                    Some(&h) if h != r.hltv_match_id => None,
+                    _ => {
+                        holder.insert(id, r.hltv_match_id);
+                        Some(id)
+                    }
+                }
+            })
+            .collect();
+        let details: Vec<String> = records
+            .iter()
+            .map(|(r, _)| serde_json::to_string(&r.details))
+            .collect::<Result<_, _>>()?;
+        let rows: Vec<_> = records.iter().zip(&links).zip(&details).collect();
+        for chunk in rows.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO fs_hltv_records(hltv_match_id, match_id, team_a, team_a_key, team_a_id, team_b,
+                    team_b_key, team_b_id, event_id, event_name, format, started_at, lan, details, finished_at,
+                    fetched_at) ",
+            );
+            q.push_values(chunk, |mut b, (((r, fetched_at), link), details)| {
+                b.push_bind(r.hltv_match_id)
+                    .push_bind(**link)
+                    .push_bind(r.teams[0].name.clone())
+                    .push_bind(r.teams[0].key.clone())
+                    .push_bind(r.teams[0].id)
+                    .push_bind(r.teams[1].name.clone())
+                    .push_bind(r.teams[1].key.clone())
+                    .push_bind(r.teams[1].id)
+                    .push_bind(r.event_id)
+                    .push_bind(r.event_name.clone())
+                    .push_bind(r.format.clone())
+                    .push_bind(r.started_at)
+                    .push_bind(r.lan)
+                    .push_bind((*details).clone())
+                    .push_bind(r.finished_at)
+                    .push_bind(*fetched_at);
+            });
+            q.push(
+                " ON CONFLICT(hltv_match_id) DO UPDATE SET
+                    match_id=coalesce(excluded.match_id, fs_hltv_records.match_id),
+                    team_a=excluded.team_a, team_a_key=excluded.team_a_key, team_a_id=excluded.team_a_id,
+                    team_b=excluded.team_b, team_b_key=excluded.team_b_key, team_b_id=excluded.team_b_id,
+                    event_id=excluded.event_id, event_name=excluded.event_name, format=excluded.format,
+                    started_at=excluded.started_at, lan=excluded.lan, details=excluded.details,
+                    finished_at=coalesce(excluded.finished_at, fs_hltv_records.finished_at),
+                    fetched_at=excluded.fetched_at",
+            );
+            q.build().execute(&mut *tx).await?;
         }
+        let stale: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| existing.contains(id))
+            .collect();
+        for chunk in stale.chunks(CHUNK) {
+            let mut q =
+                QueryBuilder::<Sqlite>::new("DELETE FROM fs_hltv_maps WHERE hltv_match_id IN (");
+            let mut list = q.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            q.push(")");
+            q.build().execute(&mut *tx).await?;
+        }
+        let maps: Vec<_> = records
+            .iter()
+            .flat_map(|(r, fetched_at)| {
+                r.maps
+                    .iter()
+                    .enumerate()
+                    .map(move |(position, map)| (r, *fetched_at, position as i64, map))
+            })
+            .collect();
+        for chunk in maps.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO fs_hltv_maps(hltv_match_id, position, map_name, a_won, score_a, score_b,
+                    finished_at, fetched_at) ",
+            );
+            q.push_values(chunk, |mut b, (r, fetched_at, position, map)| {
+                b.push_bind(r.hltv_match_id)
+                    .push_bind(*position)
+                    .push_bind(map.name.clone())
+                    .push_bind(map.a_won)
+                    .push_bind(map.scores.map(|s| s[0]))
+                    .push_bind(map.scores.map(|s| s[1]))
+                    .push_bind(r.finished_at)
+                    .push_bind(*fetched_at);
+            });
+            q.push(" ON CONFLICT(hltv_match_id, position) DO NOTHING");
+            q.build().execute(&mut *tx).await?;
+        }
+        // A rewrite without a finish keeps the stored one on its maps too.
         sqlx::query(
-            "INSERT INTO fs_hltv_records(hltv_match_id, match_id, team_a, team_a_key, team_a_id, team_b,
-                team_b_key, team_b_id, event_id, event_name, format, started_at, lan, details, finished_at, fetched_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(hltv_match_id) DO UPDATE SET
-                match_id=coalesce(excluded.match_id, fs_hltv_records.match_id),
-                team_a=excluded.team_a, team_a_key=excluded.team_a_key, team_a_id=excluded.team_a_id,
-                team_b=excluded.team_b, team_b_key=excluded.team_b_key, team_b_id=excluded.team_b_id,
-                event_id=excluded.event_id, event_name=excluded.event_name, format=excluded.format,
-                started_at=excluded.started_at, lan=excluded.lan, details=excluded.details,
-                finished_at=coalesce(excluded.finished_at, fs_hltv_records.finished_at),
-                fetched_at=excluded.fetched_at",
+            "UPDATE fs_hltv_maps SET finished_at =
+                (SELECT r.finished_at FROM fs_hltv_records r WHERE r.hltv_match_id = fs_hltv_maps.hltv_match_id)
+             WHERE finished_at IS NULL",
         )
-        .bind(r.hltv_match_id)
-        .bind(match_id)
-        .bind(&r.teams[0].name)
-        .bind(&r.teams[0].key)
-        .bind(r.teams[0].id)
-        .bind(&r.teams[1].name)
-        .bind(&r.teams[1].key)
-        .bind(r.teams[1].id)
-        .bind(r.event_id)
-        .bind(&r.event_name)
-        .bind(&r.format)
-        .bind(r.started_at)
-        .bind(r.lan)
-        .bind(serde_json::to_string(&r.details)?)
-        .bind(r.finished_at)
-        .bind(fetched_at)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM fs_hltv_maps WHERE hltv_match_id = ?")
-            .bind(r.hltv_match_id)
-            .execute(&mut *tx)
-            .await?;
-        for (position, map) in r.maps.iter().enumerate() {
-            sqlx::query(
-                "INSERT INTO fs_hltv_maps(hltv_match_id, position, map_name, a_won, score_a, score_b,
-                    finished_at, fetched_at)
-                 VALUES(?,?,?,?,?,?,(SELECT finished_at FROM fs_hltv_records WHERE hltv_match_id = ?),?)",
-            )
-            .bind(r.hltv_match_id)
-            .bind(position as i64)
-            .bind(&map.name)
-            .bind(map.a_won)
-            .bind(map.scores.map(|s| s[0]))
-            .bind(map.scores.map(|s| s[1]))
-            .bind(r.hltv_match_id)
-            .bind(fetched_at)
-            .execute(&mut *tx)
-            .await?;
-        }
-        Ok(new)
+        self.bump(&mut tx).await?;
+        tx.commit().await?;
+        let updated = existing.len() as u64;
+        Ok(Upsert {
+            inserted: records.len() as u64 - updated,
+            updated,
+        })
     }
 
     pub async fn upsert_pages(
@@ -409,25 +474,30 @@ impl SqliteFeatureStore {
         badges: &[(String, Timestamp, u32, Option<i64>)],
         fetched_at: Timestamp,
     ) -> Result<Upsert, StoreError> {
-        let mut out = Upsert::default();
         let mut tx = self.db.begin().await?;
-        for (key, at, rank, team_id) in badges {
-            let done = sqlx::query(
-                "INSERT INTO fs_hltv_rank_badges(team_key, finished_at, rank, hltv_team_id, fetched_at)
-                 VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
-            )
-            .bind(key)
-            .bind(at)
-            .bind(i64::from(*rank))
-            .bind(team_id)
-            .bind(fetched_at)
-            .execute(&mut *tx)
-            .await?;
-            out.add(done.rows_affected() == 1);
+        let before = Self::count(&mut tx, "SELECT count(*) FROM fs_hltv_rank_badges").await?;
+        for chunk in badges.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO fs_hltv_rank_badges(team_key, finished_at, rank, hltv_team_id, fetched_at) ",
+            );
+            q.push_values(chunk, |mut b, (key, at, rank, team_id)| {
+                b.push_bind(key.clone())
+                    .push_bind(*at)
+                    .push_bind(i64::from(*rank))
+                    .push_bind(*team_id)
+                    .push_bind(fetched_at);
+            });
+            q.push(" ON CONFLICT DO NOTHING");
+            q.build().execute(&mut *tx).await?;
         }
+        let inserted =
+            Self::count(&mut tx, "SELECT count(*) FROM fs_hltv_rank_badges").await? - before;
         self.bump(&mut tx).await?;
         tx.commit().await?;
-        Ok(out)
+        Ok(Upsert {
+            inserted,
+            updated: badges.len() as u64 - inserted,
+        })
     }
 
     /// A weekly ranking (`week` = `YYYY-MM-DD`), replacing a stored copy.
@@ -458,20 +528,21 @@ impl SqliteFeatureStore {
             .bind(week)
             .execute(&mut *tx)
             .await?;
-        for (position, e) in entries.iter().enumerate() {
-            sqlx::query(
-                "INSERT INTO fs_hltv_ranking_entries(week, position, rank, team_id, team_name, team_key, points)
-                 VALUES(?,?,?,?,?,?,?)",
-            )
-            .bind(week)
-            .bind(position as i64)
-            .bind(i64::from(e.entry.rank))
-            .bind(e.entry.id)
-            .bind(&e.name)
-            .bind(&e.entry.key)
-            .bind(i64::from(e.entry.points))
-            .execute(&mut *tx)
-            .await?;
+        let rows: Vec<_> = entries.iter().enumerate().collect();
+        for chunk in rows.chunks(CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO fs_hltv_ranking_entries(week, position, rank, team_id, team_name, team_key, points) ",
+            );
+            q.push_values(chunk, |mut b, (position, e)| {
+                b.push_bind(week.to_owned())
+                    .push_bind(*position as i64)
+                    .push_bind(i64::from(e.entry.rank))
+                    .push_bind(e.entry.id)
+                    .push_bind(e.name.clone())
+                    .push_bind(e.entry.key.clone())
+                    .push_bind(i64::from(e.entry.points));
+            });
+            q.build().execute(&mut *tx).await?;
         }
         self.bump(&mut tx).await?;
         tx.commit().await?;

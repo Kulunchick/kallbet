@@ -6,7 +6,8 @@
 //! - `hltv_pages`: what the forecaster reads from raw HLTV pages beyond the #36
 //!   record (port of `kbml/hltv_html.py`); `records`: parsed sources to rows.
 //! - `collect`: incremental collectors (PandaScore finished Matches; HLTV
-//!   ranking, listing, pre-match views and records through `HltvPageSource`).
+//!   ranking, pre-match views and records through `HltvPageSource`, in
+//!   production `GuardedPages` over the shared client of ticket #68).
 //! - `backfill`: the one-time import of the research archive.
 //! - `cli`: `kallbet-ai feature-store ...`.
 //!
