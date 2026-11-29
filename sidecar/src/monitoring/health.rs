@@ -246,18 +246,28 @@ impl CollectorProbe for SqliteProbe {
     async fn probe(&self) -> Result<Probe> {
         let mut probe = Probe::default();
         if self.has_table("fs_collector_state").await? {
-            let rows: Vec<(String, Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
-                "SELECT collector, last_run_at, stopped_at, stop_reason FROM fs_collector_state ORDER BY collector",
+            // A collector saves its state after a run that finished; the HLTV
+            // stop is the guard's (`hltv_stops`), not the store's.
+            let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+                "SELECT collector, last_run_at FROM fs_collector_state ORDER BY collector",
             )
             .fetch_all(&self.db)
             .await?;
-            for (name, last, stopped, reason) in rows {
-                probe.collectors.push(CollectorRun {
-                    name,
-                    last_run_at: last.and_then(micros),
-                    stopped_at: stopped.and_then(micros),
-                    stop_reason: reason,
-                });
+            for (name, last) in rows {
+                probe.collectors.push(run_of(&name, last.and_then(micros)));
+            }
+        }
+        // The HLTV page collector keeps no state row of its own: its last
+        // success is the newest page or record it stored.
+        if self.has_table("fs_hltv_pages").await? && !probe.collectors.iter().any(|c| c.name == "hltv") {
+            let newest: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(t) FROM (SELECT MAX(fetched_at) AS t FROM fs_hltv_pages
+                 UNION ALL SELECT MAX(fetched_at) FROM fs_hltv_records)",
+            )
+            .fetch_one(&self.db)
+            .await?;
+            if let Some(at) = newest.and_then(micros) {
+                probe.collectors.push(run_of("hltv", Some(at)));
             }
         }
         let mut tables = Vec::new();

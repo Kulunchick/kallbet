@@ -351,9 +351,9 @@ async fn the_report_reads_the_guard_the_feature_store_and_the_older_feeds_from_s
         .execute(&pool)
         .await
         .unwrap();
-    // No feature store yet: its tables are simply absent.
+    // The feature store (#69) is migrated but empty.
     let report = build_report(&audit, &SqliteProbe::new(pool.clone()), budget(), now).await.unwrap();
-    assert!(report.health.feature_store.is_empty());
+    assert!(report.health.feature_store.iter().all(|t| t.rows == 0 && t.newest_finished_at.is_none()));
     assert_eq!(report.health.hltv.today.spent, 2);
     assert_eq!(report.health.hltv.state, "active");
     let by = |name: &str| report.health.collectors.iter().find(|c| c.name == name).unwrap().clone();
@@ -361,29 +361,36 @@ async fn the_report_reads_the_guard_the_feature_store_and_the_older_feeds_from_s
     assert_eq!(by("market").lag_seconds, Some(1800));
     assert_eq!(by("pandascore-finished").state, "not_configured");
 
-    // The feature store of #69 (its DDL, reduced to the columns read here).
-    sqlx::query("CREATE TABLE fs_collector_state (collector TEXT PRIMARY KEY, last_run_at INTEGER, watermark INTEGER, stopped_at INTEGER, stop_reason TEXT)")
-        .execute(&pool).await.unwrap();
-    sqlx::query("CREATE TABLE fs_matches (match_id INTEGER PRIMARY KEY, finished_at INTEGER)")
-        .execute(&pool).await.unwrap();
     let micros = |text: &str| at(text).timestamp_micros();
     sqlx::query("INSERT INTO fs_collector_state(collector, last_run_at) VALUES('pandascore-finished', ?)")
         .bind(micros("2026-11-29T10:00:00Z")).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO fs_collector_state(collector, last_run_at, stopped_at, stop_reason) VALUES('hltv', ?, ?, 'HTTP 429')")
-        .bind(micros("2026-11-29T06:00:00Z")).bind(micros("2026-11-29T07:00:00Z")).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO fs_collector_state(collector, last_run_at) VALUES('hltv-ranking', ?)")
+        .bind(micros("2026-11-27T06:00:00Z")).execute(&pool).await.unwrap();
+    // The HLTV pages collector has no state row of its own in a fresh store: the newest page counts.
+    sqlx::query("INSERT INTO fs_hltv_pages(hltv_match_id, finished_at, team_a_key, team_b_key, projected, fetched_at) VALUES(5, ?, 'a', 'b', 0, ?)")
+        .bind(micros("2026-11-29T09:00:00Z")).bind(micros("2026-11-29T09:30:00Z")).execute(&pool).await.unwrap();
     for (id, finished) in [(1, "2026-11-20T00:00:00Z"), (2, "2026-11-28T18:00:00Z")] {
-        sqlx::query("INSERT INTO fs_matches(match_id, finished_at) VALUES(?, ?)")
-            .bind(id).bind(micros(finished)).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO fs_matches(match_id, team_a, team_a_key, team_b, team_b_key, cutoff, a_won, finished_at, fetched_at)
+             VALUES(?, 'A', 'a', 'B', 'b', ?, 1, ?, ?)",
+        )
+        .bind(id).bind(micros(finished)).bind(micros(finished)).bind(micros(finished))
+        .execute(&pool).await.unwrap();
     }
     let report = build_report(&audit, &SqliteProbe::new(pool), budget(), now).await.unwrap();
     let by = |name: &str| report.health.collectors.iter().find(|c| c.name == name).unwrap().clone();
     assert_eq!(by("pandascore-finished").state, "ok");
     assert_eq!(by("pandascore-finished").lag_seconds, Some(7200));
-    assert_eq!(by("hltv").state, "stopped");
+    assert_eq!(by("hltv-ranking").state, "ok");
+    assert_eq!(by("hltv").state, "ok");
+    assert_eq!(by("hltv").lag_seconds, Some(9000), "from the newest stored page");
+    let table = |name: &str| report.health.feature_store.iter().find(|t| t.table == name).unwrap().clone();
     assert_eq!(
-        report.health.feature_store,
-        [TableRows { table: "fs_matches".into(), rows: 2, newest_finished_at: Some(at("2026-11-28T18:00:00Z")) }]
+        table("fs_matches"),
+        TableRows { table: "fs_matches".into(), rows: 2, newest_finished_at: Some(at("2026-11-28T18:00:00Z")) }
     );
+    assert_eq!(table("fs_hltv_pages").newest_finished_at, Some(at("2026-11-29T09:00:00Z")));
+    assert_eq!(table("fs_hltv_records").rows, 0);
 }
 
 #[tokio::test]
