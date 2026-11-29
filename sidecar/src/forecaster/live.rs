@@ -19,8 +19,10 @@
 use super::{Forecaster, LGBM, LOGREG, LoadError, LoadProblem, models};
 use crate::adapters::lab::MatchView;
 use crate::catchup::{Calibration, Input, ProbabilityInput};
-use crate::forecaster_features::store::{FeatureRequest, FeatureRows, FeatureStore, Observation};
-use crate::forecaster_features::{p3_all, p3_rw};
+use crate::forecaster_features::FeatureContext;
+use crate::forecaster_features::store::{
+    FeatureBatch, FeatureRequest, FeatureRows, FeatureStore, Observation,
+};
 use crate::promotion::Live;
 use crate::team_names::team_key;
 use crate::*;
@@ -141,6 +143,25 @@ pub trait FeatureSource: Send + Sync {
     async fn event_tier(&self, _teams: &[String; 2], _start: i64) -> Result<Option<String>> {
         Ok(None)
     }
+
+    /// [`FeatureStore::feature_batch`]: requests sharing one cutoff, the
+    /// history once.
+    async fn batch(&self, requests: &[FeatureRequest]) -> Result<FeatureBatch> {
+        let mut batch = FeatureBatch::default();
+        for (i, request) in requests.iter().enumerate() {
+            let (history, own) = self.rows(request).await?.split();
+            if i == 0 {
+                batch.history = history;
+            }
+            batch.own.push(own);
+        }
+        Ok(batch)
+    }
+
+    /// [`FeatureStore::feature_own_rows`]: only the request's own rows.
+    async fn own_rows(&self, request: &FeatureRequest) -> Result<FeatureRows> {
+        Ok(self.rows(request).await?.split().1)
+    }
 }
 
 #[async_trait::async_trait]
@@ -158,6 +179,14 @@ impl<S: FeatureStore> FeatureSource for S {
     }
     async fn event_tier(&self, teams: &[String; 2], start: i64) -> Result<Option<String>> {
         Ok(FeatureStore::event_tier(self, teams, start).await?)
+    }
+
+    async fn batch(&self, requests: &[FeatureRequest]) -> Result<FeatureBatch> {
+        Ok(self.feature_batch(requests).await?)
+    }
+
+    async fn own_rows(&self, request: &FeatureRequest) -> Result<FeatureRows> {
+        Ok(self.feature_own_rows(request).await?)
     }
 }
 
@@ -188,6 +217,10 @@ pub struct LiveForecaster {
     tier: String,
     dir: PathBuf,
     state: RwLock<Arc<Models>>,
+    /// The feature context of the latest cutoff asked for (#74): a tick's
+    /// Matches share the tick's instant, so the history prefix is prepared
+    /// once per tick, not once per Match.
+    context: std::sync::Mutex<Option<CachedContext>>,
 }
 
 /// What a bot's forecaster has loaded: one model per name of the variant.
@@ -201,6 +234,16 @@ struct Models {
     /// Newer files passed over, and models kept after a failed reload.
     notes: Vec<String>,
     fingerprint: String,
+}
+
+/// A prepared history prefix: its store (by address) and cutoff.
+struct CachedContext {
+    store: usize,
+    context: std::sync::Arc<FeatureContext>,
+}
+
+fn store_id(store: &dyn FeatureSource) -> usize {
+    store as *const dyn FeatureSource as *const () as usize
 }
 
 /// One forecast: the forecaster's probability for team A, or why there is none.
@@ -297,6 +340,7 @@ impl LiveForecaster {
             tier: tier.to_owned(),
             dir: dir.to_owned(),
             state: RwLock::new(Arc::new(models)),
+            context: Default::default(),
         };
         forecaster.log(None);
         forecaster
@@ -392,13 +436,22 @@ impl LiveForecaster {
     /// the feature computation reads only rows observed strictly before the
     /// request's cutoff.
     pub fn forecast_rows(&self, request: &FeatureRequest, rows: &FeatureRows) -> Forecast {
+        self.models()?;
+        self.forecast_with(&FeatureContext::new(rows, request.cutoff), request, rows)
+    }
+
+    /// [`Self::forecast_rows`] from a prepared history prefix (`context`, at
+    /// the request's cutoff) and the request's own rows (`own`: market, VRS,
+    /// pages). Equal to `forecast_rows` on the whole answer.
+    pub fn forecast_with(
+        &self,
+        context: &FeatureContext,
+        request: &FeatureRequest,
+        own: &FeatureRows,
+    ) -> Forecast {
         let models = self.models()?;
         for team in &request.teams {
-            let known = rows
-                .results
-                .iter()
-                .any(|r| r.finished_at < request.cutoff && r.teams.contains(team));
-            if !known {
+            if !context.knows(team) {
                 return Err(Fallback::MissingInputs(format!(
                     "the feature store has no finished Match of {team} before the cutoff"
                 )));
@@ -407,8 +460,8 @@ impl LiveForecaster {
         let mut ps = Vec::with_capacity(models.len());
         for model in &models {
             let row = match model.name() {
-                LGBM => p3_all(request, rows),
-                _ => p3_rw(request, rows),
+                LGBM => context.p3_all(request, own),
+                _ => context.p3_rw(request, own),
             };
             if model.name() == LOGREG
                 && let Some(i) = row.iter().position(|x| !x.is_finite())
@@ -432,13 +485,89 @@ impl LiveForecaster {
         })
     }
 
+    /// The feature context at `request`'s cutoff and the request's own rows,
+    /// the store's history read once and prepared. With `cache`, the context
+    /// last prepared from the same store at the same cutoff is reused (a tick).
+    async fn context_for(
+        &self,
+        store: &dyn FeatureSource,
+        request: &FeatureRequest,
+        cache: bool,
+    ) -> Result<(std::sync::Arc<FeatureContext>, FeatureRows)> {
+        let id = store_id(store);
+        let cached = cache
+            .then(|| {
+                self.context.lock().ok().and_then(|c| {
+                    c.as_ref()
+                        .filter(|c| c.store == id && c.context.cutoff() == request.cutoff)
+                        .map(|c| c.context.clone())
+                })
+            })
+            .flatten();
+        if let Some(context) = cached {
+            return Ok((context, store.own_rows(request).await?));
+        }
+        let mut batch = store.batch(std::slice::from_ref(request)).await?;
+        let own = batch.own.pop().unwrap_or_default();
+        let context = std::sync::Arc::new(FeatureContext::new(&batch.history, request.cutoff));
+        if cache && let Ok(mut c) = self.context.lock() {
+            *c = Some(CachedContext {
+                store: id,
+                context: context.clone(),
+            });
+        }
+        Ok((context, own))
+    }
+
     /// [`Self::forecast_rows`] with the rows the store gives.
     pub async fn forecast(&self, store: &dyn FeatureSource, request: &FeatureRequest) -> Forecast {
         self.models()?;
-        match store.rows(request).await {
-            Ok(rows) => self.forecast_rows(request, &rows),
+        match self.context_for(store, request, false).await {
+            Ok((context, own)) => self.forecast_with(&context, request, &own),
             Err(e) => Err(Fallback::MissingInputs(format!("feature store: {e}"))),
         }
+    }
+
+    /// Forecasts for many requests (#74: the Pick'em matrix): the store is
+    /// asked once per distinct cutoff for the history prefix
+    /// ([`FeatureSource::batch`]), which is prepared once; each request then
+    /// costs only its own rows. Equal to [`Self::forecast`] of each request.
+    pub async fn forecast_batch(
+        &self,
+        store: &dyn FeatureSource,
+        requests: &[FeatureRequest],
+    ) -> Vec<Forecast> {
+        if let Err(why) = self.models() {
+            return vec![Err(why); requests.len()];
+        }
+        let mut out: Vec<Option<Forecast>> = vec![None; requests.len()];
+        let mut cutoffs: Vec<i64> = requests.iter().map(|r| r.cutoff).collect();
+        cutoffs.sort_unstable();
+        cutoffs.dedup();
+        for cutoff in cutoffs {
+            let (index, group): (Vec<usize>, Vec<FeatureRequest>) = requests
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.cutoff == cutoff)
+                .map(|(i, r)| (i, r.clone()))
+                .unzip();
+            match store.batch(&group).await {
+                Ok(batch) => {
+                    let context = FeatureContext::new(&batch.history, cutoff);
+                    for ((i, request), own) in index.into_iter().zip(&group).zip(&batch.own) {
+                        out[i] = Some(self.forecast_with(&context, request, own));
+                    }
+                }
+                Err(e) => {
+                    for i in index {
+                        out[i] = Some(Err(Fallback::MissingInputs(format!("feature store: {e}"))));
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|f| f.expect("every request is in one cutoff group"))
+            .collect()
     }
 
     /// The request for a live Match at `cutoff` (the decision instant).
@@ -495,16 +624,16 @@ impl LiveForecaster {
                 }
             }
         }
-        let mut rows = match store.rows(&request).await {
-            Ok(rows) => rows,
+        let (context, mut own) = match self.context_for(store, &request, true).await {
+            Ok(found) => found,
             Err(e) => {
                 return Ok(Err(Fallback::MissingInputs(format!("feature store: {e}"))));
             }
         };
         if let Some(quote) = quote.filter(|_| !kept) {
-            rows.market.push(quote);
+            own.market.push(quote);
         }
-        Ok(self.forecast_rows(&request, &rows))
+        Ok(self.forecast_with(&context, &request, &own))
     }
 
     /// The Pick'em hook (#74): P(`teams[0]` beats `teams[1]`) in `format` as of

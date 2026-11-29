@@ -1338,3 +1338,43 @@ async fn the_backfilled_archive_reproduces_the_parity_fixture() {
     println!("{checked} Matches; columns that differ (column, Matches): {wrong:?}");
     assert!(wrong.is_empty());
 }
+
+// ------------------------------------------------------------------ the batch read (#74)
+
+/// `feature_batch` reads the history once for requests sharing a cutoff and
+/// gives each request's own rows: equal to `feature_rows` of each, split. All
+/// cases re-asked at one cutoff after the fixture; every 25th also against
+/// the whole `feature_rows` (each copies the whole history).
+#[tokio::test]
+async fn the_batch_read_equals_the_per_request_read() {
+    let bytes = include_bytes!("fixtures/forecaster/features.json.gz");
+    let mut json = Vec::new();
+    GzDecoder::new(bytes.as_slice()).read_to_end(&mut json).unwrap();
+    let Fixture { history, cases, .. } = serde_json::from_slice(&json).unwrap();
+    let (_dir, store) = open().await;
+    load_fixture(&store, &history, &cases).await;
+    let cutoff = history.results.iter().map(|r| r.finished_at).max().unwrap() + DAY;
+    let requests: Vec<_> = cases
+        .iter()
+        .map(|c| FeatureRequest { cutoff, ..c.request.clone() })
+        .collect();
+    let batch = store.feature_batch(&requests).await.unwrap();
+    assert_eq!(batch.own.len(), requests.len());
+    let mut own_rows = 0;
+    for (i, request) in requests.iter().enumerate() {
+        let alone = store.feature_own_rows(request).await.unwrap();
+        assert_eq!(serde_json::to_value(&alone).unwrap(), serde_json::to_value(&batch.own[i]).unwrap(), "case {i}");
+        own_rows += batch.own[i].market.len() + batch.own[i].vrs.len() + batch.own[i].pages.len();
+        if i % 25 == 0 {
+            let (history_i, own_i) = store.feature_rows(request).await.unwrap().split();
+            assert_eq!(serde_json::to_value(&own_i).unwrap(), serde_json::to_value(&batch.own[i]).unwrap(), "case {i}");
+            assert_eq!(serde_json::to_value(&history_i).unwrap(), serde_json::to_value(&batch.history).unwrap(), "case {i}");
+        }
+    }
+    assert!(own_rows > 0);
+    assert!(!batch.history.results.is_empty() && !batch.history.hltv.is_empty());
+    // One cutoff per batch.
+    let mut mixed = requests[..2].to_vec();
+    mixed[1].cutoff -= 1;
+    assert!(store.feature_batch(&mixed).await.is_err());
+}

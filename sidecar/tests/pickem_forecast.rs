@@ -349,6 +349,24 @@ impl FeatureSource for FixtureStore {
     async fn rows(&self, _: &FeatureRequest) -> Result<FeatureRows> {
         Ok(self.0.clone())
     }
+
+    // The same rows for every request: the history once, as a live store does.
+    async fn batch(&self, requests: &[FeatureRequest]) -> Result<kallbet_ai::forecaster_features::store::FeatureBatch> {
+        let (history, own) = self.0.clone().split();
+        Ok(kallbet_ai::forecaster_features::store::FeatureBatch {
+            history,
+            own: vec![own; requests.len()],
+        })
+    }
+
+    async fn own_rows(&self, _: &FeatureRequest) -> Result<FeatureRows> {
+        Ok(FeatureRows {
+            market: self.0.market.clone(),
+            vrs: self.0.vrs.clone(),
+            pages: self.0.pages.clone(),
+            ..FeatureRows::default()
+        })
+    }
 }
 
 /// Fifteen teams the fixture history knows and one it does not.
@@ -576,12 +594,19 @@ async fn full_history_matrix_and_solve_runtime() {
             *self.1.lock().unwrap() += t.elapsed();
             rows
         }
+
+        async fn batch(&self, requests: &[FeatureRequest]) -> Result<kallbet_ai::forecaster_features::store::FeatureBatch> {
+            let t = std::time::Instant::now();
+            let batch = self.0.batch(requests).await;
+            *self.1.lock().unwrap() += t.elapsed();
+            batch
+        }
     }
     let store = Timed(FixtureStore(history()), Default::default());
     let started = std::time::Instant::now();
     let matrix = build_matrix(&forecaster, &store, &teams, &[Format::Bo1, Format::Bo3], &|_, _| 0.5, stage_cutoff()).await;
     let in_store = *store.1.lock().unwrap();
-    eprintln!("full-history matrix: {} forecasts in {:?} ({in_store:?} of it in the fixture store's clones) on {} threads",
+    eprintln!("full-history matrix: {} forecasts in {:?} ({in_store:?} of it in the fixture store) on {} threads",
         matrix.cells.len(), started.elapsed(), std::thread::available_parallelism().map_or(1, |n| n.get()));
     assert_eq!(matrix.anchored.len(), 15);
     let stage = &reference().stages[0];

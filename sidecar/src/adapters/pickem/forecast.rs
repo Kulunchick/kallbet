@@ -102,21 +102,11 @@ impl StageMatrix {
     }
 }
 
-/// Threads that compute forecasts: each holds its own copy of the history.
-const FORECAST_THREADS: usize = 4;
-
 /// P(a beats b) in `format` for every pairing of `teams` as
-/// [`LiveForecaster::pairwise`] gives it at `cutoff` (its request, the
-/// store's rows, `forecast_rows`); `anchor_map(a, b)` (the anchor's map
-/// probability) where the forecaster has none.
-///
-/// By the [`FeatureStore`](crate::forecaster_features::store::FeatureStore)
-/// contract the history prefix (results, HLTV records, ranking weeks, rank
-/// badges) depends on the cutoff alone, which all 240 requests share; only
-/// the market, VRS and page rows are the request's. So one history is kept,
-/// each request's own rows are swapped into a copy of it, and the forecasts
-/// are computed on [`FORECAST_THREADS`] threads (a copy each: the history is
-/// hundreds of MB of parsed rows, so one copy per core would not fit).
+/// [`LiveForecaster::pairwise`] gives it at `cutoff`; `anchor_map(a, b)` (the
+/// anchor's map probability) where the forecaster has none. The 240 requests
+/// share the cutoff, so [`LiveForecaster::forecast_batch`] reads and prepares
+/// the history prefix once and each forecast costs only its own rows.
 pub async fn build_matrix(
     forecaster: &LiveForecaster,
     store: &dyn FeatureSource,
@@ -125,7 +115,6 @@ pub async fn build_matrix(
     anchor_map: &(dyn Fn(i64, i64) -> f64 + Sync),
     cutoff: Instant,
 ) -> StageMatrix {
-    use crate::forecaster_features::store::FeatureRows;
     let mut teams = teams.to_vec();
     teams.sort_by_key(|t| t.id);
     let mut wanted = Vec::new();
@@ -138,81 +127,11 @@ pub async fn build_matrix(
     }
     let requests: Vec<_> = wanted
         .iter()
-        .map(|&(i, j, format)| forecaster.pairwise_request([&teams[i].name, &teams[j].name], format, cutoff))
+        .map(|&(i, j, format)| {
+            forecaster.pairwise_request([&teams[i].name, &teams[j].name], format, cutoff)
+        })
         .collect();
-
-    // The request's own rows, or why there are none.
-    type Own = (
-        Vec<crate::forecaster_features::store::Observation<f64>>,
-        Vec<crate::forecaster_features::store::Observation<crate::forecaster_features::store::VrsEstimate>>,
-        Vec<crate::forecaster_features::store::Observation<crate::forecaster_features::store::PageFacts>>,
-    );
-    let mut history: Option<FeatureRows> = None;
-    let mut own: Vec<std::result::Result<Own, Fallback>> = Vec::with_capacity(requests.len());
-    for request in &requests {
-        if let Some(why) = forecaster.unavailable() {
-            own.push(Err(why));
-            continue;
-        }
-        match store.rows(request).await {
-            Ok(mut rows) => {
-                let parts = (
-                    std::mem::take(&mut rows.market),
-                    std::mem::take(&mut rows.vrs),
-                    std::mem::take(&mut rows.pages),
-                );
-                if history.is_none() {
-                    history = Some(rows);
-                }
-                own.push(Ok(parts));
-            }
-            Err(e) => own.push(Err(Fallback::MissingInputs(format!("feature store: {e}")))),
-        }
-    }
-
-    let mut forecasts: Vec<Option<crate::forecaster::live::Forecast>> = vec![None; requests.len()];
-    let mut work: Vec<(usize, Own)> = Vec::new();
-    for (k, got) in own.into_iter().enumerate() {
-        match got {
-            Ok(parts) => work.push((k, parts)),
-            Err(why) => forecasts[k] = Some(Err(why)),
-        }
-    }
-    if let Some(history) = &history {
-        let lanes = FORECAST_THREADS.min(threads()).max(1);
-        let mut shares: Vec<Vec<(usize, Own)>> = (0..lanes).map(|_| Vec::new()).collect();
-        for (n, item) in work.into_iter().enumerate() {
-            shares[n % lanes].push(item);
-        }
-        let requests = &requests;
-        let done: Vec<Vec<(usize, crate::forecaster::live::Forecast)>> = cpu_bound(|| std::thread::scope(|scope| {
-            let handles: Vec<_> = shares
-                .into_iter()
-                .map(|share| {
-                    scope.spawn(move || {
-                        let mut rows = history.clone();
-                        share
-                            .into_iter()
-                            .map(|(k, (market, vrs, pages))| {
-                                rows.market = market;
-                                rows.vrs = vrs;
-                                rows.pages = pages;
-                                (k, forecaster.forecast_rows(&requests[k], &rows))
-                            })
-                            .collect()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("a forecast thread panicked"))
-                .collect()
-        }));
-        for (k, forecast) in done.into_iter().flatten() {
-            forecasts[k] = Some(forecast);
-        }
-    }
-    let forecasts = forecasts.into_iter().map(|f| f.expect("every request has a forecast or a reason"));
+    let forecasts = forecaster.forecast_batch(store, &requests).await;
 
     let mut cells = Vec::with_capacity(wanted.len());
     let mut anchored: Vec<[i64; 2]> = Vec::new();

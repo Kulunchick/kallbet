@@ -40,74 +40,117 @@ fn overlap<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> usize {
     a.intersection(b).count()
 }
 
-fn ranks(rows: &FeatureRows, keys: [&str; 2], cutoff: i64) -> [f64; 7] {
-    let mut badges = HashMap::<&str, Vec<(i64, u32)>>::new();
-    for row in rows.rank_badges.iter().filter(|r| r.observed_at < cutoff) {
-        badges
-            .entry(&row.value.0)
-            .or_default()
-            .push((row.observed_at, row.value.1));
+/// Rank badges by team key, oldest first.
+type Badges = HashMap<String, Vec<(i64, u32)>>;
+/// A finished result: teams, its own cutoff, whether team A won.
+type Finished = ([String; 2], i64, bool);
+
+/// What [`p3_all`]'s extended columns take from the history prefix at one
+/// cutoff: rank badges, the finished results in order, and the HLTV match
+/// history. The same for every request at that cutoff (#74).
+pub(super) struct Ext {
+    cutoff: i64,
+    badges: Badges,
+    /// Finished before the cutoff, by (finish, Match id).
+    results: Vec<Finished>,
+    history: History,
+}
+
+impl Ext {
+    pub(super) fn new(rows: &FeatureRows, cutoff: i64) -> Self {
+        let mut badges = Badges::new();
+        for row in rows.rank_badges.iter().filter(|r| r.observed_at < cutoff) {
+            badges
+                .entry(row.value.0.clone())
+                .or_default()
+                .push((row.observed_at, row.value.1));
+        }
+        for team in badges.values_mut() {
+            // Python takes the lowest of multiple ranks for the same timestamp.
+            team.sort_unstable_by_key(|&(at, rank)| (at, std::cmp::Reverse(rank)));
+        }
+        let mut results: Vec<_> = rows
+            .results
+            .iter()
+            .filter(|r| r.finished_at < cutoff)
+            .collect();
+        results.sort_by_key(|r| (r.finished_at, r.match_id));
+        let results = results
+            .into_iter()
+            .map(|r| (r.teams.clone(), r.cutoff, r.a_won))
+            .collect();
+        let mut records: Vec<_> = rows
+            .hltv
+            .iter()
+            .filter(|r| r.finished_at < cutoff)
+            .collect();
+        records.sort_by_key(|r| (r.finished_at, r.match_id));
+        let mut history = History::default();
+        for record in records {
+            history.add(record);
+        }
+        Self {
+            cutoff,
+            badges,
+            results,
+            history,
+        }
     }
-    for team in badges.values_mut() {
-        // Python takes the lowest of multiple ranks for the same timestamp.
-        team.sort_unstable_by_key(|&(at, rank)| (at, std::cmp::Reverse(rank)));
-    }
-    let rank = |key: &str, at: i64| {
-        let team = badges.get(key)?;
+
+    fn rank(&self, key: &str, at: i64) -> Option<f64> {
+        let team = self.badges.get(key)?;
         let index = team.partition_point(|&(observed, _)| observed < at);
         let &(observed, value) = team.get(index.checked_sub(1)?)?;
         (at - observed <= 35 * DAY).then_some(f64::from(value.min(150)))
-    };
-    let [a, b] = keys.map(|key| rank(key, cutoff));
-    let [ra, rb] = [a, b].map(|x| x.unwrap_or(150.0));
-    let momentum = |days| {
-        let [ma, mb] = [0, 1].map(|side| {
-            rank(keys[side], cutoff - days * DAY)
-                .zip([a, b][side])
-                .map_or(0.0, |(back, now)| back - now)
+    }
+
+    fn ranks(&self, keys: [&str; 2]) -> [f64; 7] {
+        let cutoff = self.cutoff;
+        let [a, b] = keys.map(|key| self.rank(key, cutoff));
+        let [ra, rb] = [a, b].map(|x| x.unwrap_or(150.0));
+        let momentum = |days| {
+            let [ma, mb] = [0, 1].map(|side| {
+                self.rank(keys[side], cutoff - days * DAY)
+                    .zip([a, b][side])
+                    .map_or(0.0, |(back, now)| back - now)
+            });
+            (ma - mb) / 10.0
+        };
+        let [oa, ob] = keys.map(|key| {
+            let mut recent = Vec::new();
+            let mut top = Vec::new();
+            for (teams, at, a_won) in self.results.iter().rev() {
+                let Some(side) = teams.iter().position(|team| team == key) else {
+                    continue;
+                };
+                let opponent = self.rank(&teams[1 - side], (*at).min(cutoff)).unwrap_or(150.0);
+                let won = f64::from(*a_won == (side == 0));
+                if recent.len() < 15 {
+                    recent.push((won, 1.0 / (1.0 + opponent).log2()));
+                }
+                if top.len() < 10 && opponent <= 20.0 {
+                    top.push(won);
+                }
+                if recent.len() == 15 && top.len() == 10 {
+                    break;
+                }
+            }
+            [
+                (recent.iter().rev().map(|(x, w)| x * w).sum::<f64>() + 0.5)
+                    / (recent.iter().rev().map(|(_, w)| w).sum::<f64>() + 1.0),
+                (top.iter().sum::<f64>() + 1.0) / (top.len() as f64 + 2.0),
+            ]
         });
-        (ma - mb) / 10.0
-    };
-    let mut results: Vec<_> = rows
-        .results
-        .iter()
-        .filter(|r| r.finished_at < cutoff)
-        .collect();
-    results.sort_by_key(|r| (r.finished_at, r.match_id));
-    let [oa, ob] = keys.map(|key| {
-        let mut recent = Vec::new();
-        let mut top = Vec::new();
-        for r in results.iter().rev() {
-            let Some(side) = r.teams.iter().position(|team| team == key) else {
-                continue;
-            };
-            let opponent = rank(&r.teams[1 - side], r.cutoff.min(cutoff)).unwrap_or(150.0);
-            let won = f64::from(r.a_won == (side == 0));
-            if recent.len() < 15 {
-                recent.push((won, 1.0 / (1.0 + opponent).log2()));
-            }
-            if top.len() < 10 && opponent <= 20.0 {
-                top.push(won);
-            }
-            if recent.len() == 15 && top.len() == 10 {
-                break;
-            }
-        }
         [
-            (recent.iter().rev().map(|(x, w)| x * w).sum::<f64>() + 0.5)
-                / (recent.iter().rev().map(|(_, w)| w).sum::<f64>() + 1.0),
-            (top.iter().sum::<f64>() + 1.0) / (top.len() as f64 + 2.0),
+            (rb - ra) / 10.0,
+            rb.ln() - ra.ln(),
+            momentum(28),
+            momentum(84),
+            f64::from(a.is_some() && b.is_some()),
+            oa[0] - ob[0],
+            oa[1] - ob[1],
         ]
-    });
-    [
-        (rb - ra) / 10.0,
-        rb.ln() - ra.ln(),
-        momentum(28),
-        momentum(84),
-        f64::from(a.is_some() && b.is_some()),
-        oa[0] - ob[0],
-        oa[1] - ob[1],
-    ]
+    }
 }
 
 fn past(pre: &Value) -> [f64; 10] {
@@ -221,27 +264,31 @@ fn decayed(
 type PlayerStats = (i64, [Option<f64>; 3]);
 type SideStats = (i64, [Option<f64>; 2]);
 type Series = Vec<(i64, Option<f64>)>;
-type Veto<'a> = [HashSet<&'a str>; 2];
+type Veto = [HashSet<String>; 2];
 type Roster = (i64, HashSet<i64>, HashSet<i64>);
 
+/// The HLTV match history before a cutoff, by team, map and player. Owns its
+/// keys, so it can outlive the store's rows (#74).
 #[derive(Default)]
-struct History<'a> {
+struct History {
     overall: HashMap<i64, Vec<PlayerStats>>,
-    veto: HashMap<&'a str, Vec<Veto<'a>>>,
-    seen: BTreeMap<&'a str, i64>,
-    map_results: HashMap<(&'a str, &'a str), Series>,
-    map_players: HashMap<(i64, &'a str), Series>,
-    halves: HashMap<&'a str, Vec<[f64; 4]>>,
+    veto: HashMap<String, Vec<Veto>>,
+    seen: BTreeMap<String, i64>,
+    /// By team, then map.
+    map_results: HashMap<String, HashMap<String, Series>>,
+    /// By player, then map.
+    map_players: HashMap<i64, HashMap<String, Series>>,
+    halves: HashMap<String, Vec<[f64; 4]>>,
     sides: HashMap<i64, Vec<SideStats>>,
-    roster: HashMap<&'a str, Vec<Roster>>,
+    roster: HashMap<String, Vec<Roster>>,
 }
 
 fn tail<T>(data: &[T], count: usize) -> &[T] {
     &data[data.len().saturating_sub(count)..]
 }
 
-impl<'a> History<'a> {
-    fn add(&mut self, record: &'a HltvRecord) {
+impl History {
+    fn add(&mut self, record: &HltvRecord) {
         let data = &record.details;
         let time = data["started_at"].as_i64().unwrap_or(record.finished_at);
         let teams = record.teams.each_ref().map(String::as_str);
@@ -254,12 +301,12 @@ impl<'a> History<'a> {
                 }
             }
         }
-        let mut veto: [Veto<'_>; 2] = Default::default();
+        let mut veto: [Veto; 2] = Default::default();
         for step in array(&data["veto"]) {
             let map = text(&step["map_name"]);
             if !map.is_empty() {
                 self.seen
-                    .entry(map)
+                    .entry(map.to_owned())
                     .and_modify(|t| *t = (*t).max(time))
                     .or_insert(time);
             }
@@ -276,24 +323,26 @@ impl<'a> History<'a> {
                 _ => continue,
             };
             if let Some(side) = side {
-                veto[side][action].insert(map);
+                veto[side][action].insert(map.to_owned());
             }
         }
         if !array(&data["veto"]).is_empty() {
             for (team, veto) in teams.into_iter().zip(veto) {
-                self.veto.entry(team).or_default().push(veto);
+                self.veto.entry(team.to_owned()).or_default().push(veto);
             }
         }
         for map in &record.maps {
             let name = map.name.as_str();
             self.seen
-                .entry(name)
+                .entry(name.to_owned())
                 .and_modify(|t| *t = (*t).max(time))
                 .or_insert(time);
             for (side, team) in teams.into_iter().enumerate() {
                 let win = f64::from(map.a_won == (side == 0));
                 self.map_results
-                    .entry((team, name))
+                    .entry(team.to_owned())
+                    .or_default()
+                    .entry(name.to_owned())
                     .or_default()
                     .push((time, Some(win)));
             }
@@ -306,7 +355,9 @@ impl<'a> History<'a> {
                         (p["player_id"].as_i64(), p["rating"].as_f64())
                     {
                         self.map_players
-                            .entry((id, name))
+                            .entry(id)
+                            .or_default()
+                            .entry(name.to_owned())
                             .or_default()
                             .push((time, Some(rating)));
                     }
@@ -315,11 +366,11 @@ impl<'a> History<'a> {
         }
         for half in array(&data["halves"]) {
             self.halves
-                .entry(teams[0])
+                .entry(teams[0].to_owned())
                 .or_default()
                 .push(["a_ct", "a_ct_n", "a_t", "a_t_n"].map(|k| num(&half[k])));
             self.halves
-                .entry(teams[1])
+                .entry(teams[1].to_owned())
                 .or_default()
                 .push(["b_ct", "a_t_n", "b_t", "a_ct_n"].map(|k| num(&half[k])));
         }
@@ -337,7 +388,7 @@ impl<'a> History<'a> {
             for (team, (lineup, igl)) in teams.into_iter().zip([(a, ia), (b, ib)]) {
                 let ids = |v: &Value| array(v).iter().filter_map(Value::as_i64).collect();
                 self.roster
-                    .entry(team)
+                    .entry(team.to_owned())
                     .or_default()
                     .push((time, ids(lineup), ids(igl)));
             }
@@ -397,8 +448,9 @@ impl<'a> History<'a> {
         let mut total = 0.0;
         let (mut edge, mut pbar, mut depth, mut player) = (0.0, 0.0, 0.0, 0.0);
         let vetoes = keys.map(|key| tail(self.veto.get(key).map_or(&[], Vec::as_slice), 25));
-        for (&map, _) in self.seen.iter().filter(|(_, t)| cutoff - **t <= 120 * DAY) {
-            let share = |v: &[Veto<'_>], action: usize| {
+        for (map, _) in self.seen.iter().filter(|(_, t)| cutoff - **t <= 120 * DAY) {
+            let map = map.as_str();
+            let share = |v: &[Veto], action: usize| {
                 (v.iter().filter(|x| x[action].contains(map)).count() as f64 + 0.3)
                     / (v.len() as f64 + 2.0)
             };
@@ -408,7 +460,8 @@ impl<'a> History<'a> {
             let [(a, na), (b, nb)] = keys.map(|key| {
                 let entries = self
                     .map_results
-                    .get(&(key, map))
+                    .get(key)
+                    .and_then(|m| m.get(map))
                     .map_or(&[][..], Vec::as_slice);
                 decayed(tail(entries, 25).iter().copied(), cutoff, 0.5, 180.0)
             });
@@ -424,7 +477,8 @@ impl<'a> History<'a> {
                             let id = p["id"].as_i64().unwrap_or_default();
                             let entries = self
                                 .map_players
-                                .get(&(id, map))
+                                .get(&id)
+                                .and_then(|m| m.get(map))
                                 .map_or(&[][..], Vec::as_slice);
                             decayed(tail(entries, 15).iter().copied(), cutoff, 1.0, 120.0).0
                         })
@@ -578,39 +632,39 @@ fn stakes(pre: &Value, format: Format, anchor: f64) -> [f64; 10] {
     ]
 }
 
-pub fn p3_all(request: &FeatureRequest, rows: &FeatureRows) -> Vec<f64> {
-    let mut out = p3_rw(request, rows);
-    let tail = out.split_off(BASELINE_LEN);
-    let keys = request.teams.each_ref().map(String::as_str);
-    let facts = page(request, rows);
-    let pre = facts.map_or(&Value::Null, |p| &p.details);
-    let lineups = match array(&pre["lineups"]) {
-        [a, b] => Some([array(a), array(b)]),
-        _ => None,
-    };
-    let cutoff = request.cutoff;
-    let mut records: Vec<_> = rows
-        .hltv
-        .iter()
-        .filter(|r| r.finished_at < cutoff)
-        .collect();
-    records.sort_by_key(|r| (r.finished_at, r.match_id));
-    let mut history = History::default();
-    for record in records {
-        history.add(record);
+impl Ext {
+    /// The `p3_all` row of `request` from its `p3_rw` row `rw`: the history
+    /// parts from here, the page from `own`.
+    pub(super) fn p3_all(&self, rw: Vec<f64>, request: &FeatureRequest, own: &FeatureRows) -> Vec<f64> {
+        assert_eq!(request.cutoff, self.cutoff, "a feature context serves one cutoff");
+        let mut out = rw;
+        let tail = out.split_off(BASELINE_LEN);
+        let keys = request.teams.each_ref().map(String::as_str);
+        let facts = page(request, own);
+        let pre = facts.map_or(&Value::Null, |p| &p.details);
+        let lineups = match array(&pre["lineups"]) {
+            [a, b] => Some([array(a), array(b)]),
+            _ => None,
+        };
+        let cutoff = request.cutoff;
+        let history = &self.history;
+        out.extend(self.ranks(keys));
+        out.extend(past(pre));
+        out.extend(h2h(pre, lineups, cutoff, facts.map(|p| p.team_ids[0])));
+        out.extend(history.players(lineups, cutoff));
+        out.extend(history.map_pool(keys, lineups, request));
+        out.extend(history.sides(keys, lineups, cutoff));
+        out.extend(standin(pre, lineups));
+        out.extend(history.roster(keys, lineups, cutoff));
+        out.extend(stakes(pre, request.format, out[0]));
+        out.extend(tail);
+        debug_assert_eq!(out.len(), P3_ALL.len());
+        out
     }
-    out.extend(ranks(rows, keys, cutoff));
-    out.extend(past(pre));
-    out.extend(h2h(pre, lineups, cutoff, facts.map(|p| p.team_ids[0])));
-    out.extend(history.players(lineups, cutoff));
-    out.extend(history.map_pool(keys, lineups, request));
-    out.extend(history.sides(keys, lineups, cutoff));
-    out.extend(standin(pre, lineups));
-    out.extend(history.roster(keys, lineups, cutoff));
-    out.extend(stakes(pre, request.format, out[0]));
-    out.extend(tail);
-    debug_assert_eq!(out.len(), P3_ALL.len());
-    out
+}
+
+pub fn p3_all(request: &FeatureRequest, rows: &FeatureRows) -> Vec<f64> {
+    Ext::new(rows, request.cutoff).p3_all(p3_rw(request, rows), request, rows)
 }
 
 #[cfg(test)]

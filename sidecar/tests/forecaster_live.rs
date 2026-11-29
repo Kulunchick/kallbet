@@ -87,6 +87,24 @@ impl FeatureSource for FixtureStore {
     async fn rows(&self, _: &FeatureRequest) -> Result<FeatureRows> {
         Ok(self.0.clone())
     }
+
+    // The same rows for every request: the history once, as a live store does.
+    async fn batch(&self, requests: &[FeatureRequest]) -> Result<kallbet_ai::forecaster_features::store::FeatureBatch> {
+        let (history, own) = self.0.clone().split();
+        Ok(kallbet_ai::forecaster_features::store::FeatureBatch {
+            history,
+            own: vec![own; requests.len()],
+        })
+    }
+
+    async fn own_rows(&self, _: &FeatureRequest) -> Result<FeatureRows> {
+        Ok(FeatureRows {
+            market: self.0.market.clone(),
+            vrs: self.0.vrs.clone(),
+            pages: self.0.pages.clone(),
+            ..FeatureRows::default()
+        })
+    }
 }
 
 struct FailingStore;
