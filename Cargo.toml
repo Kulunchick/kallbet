@@ -45,3 +45,14 @@ tempfile = "3.27.0"
 members = ["sidecar", "hltv-client"]
 default-members = [".", "sidecar", "hltv-client"]
 resolver = "3"
+
+# Test speed: the suites are compute-heavy (simulations, backtests, DP), so the
+# dev/test profile is lightly optimised. Debug assertions and overflow checks
+# stay on (dev defaults); debuginfo is trimmed to line tables, enough for
+# backtraces and breakpoints on lines.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3

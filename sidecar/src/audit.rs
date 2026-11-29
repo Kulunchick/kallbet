@@ -6,12 +6,19 @@ pub struct Audit {
 }
 impl Audit {
     pub async fn open(path: &Path) -> Result<Self> {
-        let db = SqlitePool::connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
-        .await?;
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        // Tests only (the crate's own dev-dependency turns the feature on):
+        // the audit file lives in a temp dir and is thrown away, so skip the
+        // fsyncs and on-disk journal that make every audit write slow on
+        // Windows. The rollback journal stays (in memory), so transactions
+        // still roll back.
+        #[cfg(feature = "test-fast-sqlite")]
+        let options = options
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Memory)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+        let db = SqlitePool::connect_with(options).await?;
         sqlx::migrate!("./migrations").run(&db).await?;
         Ok(Self { db })
     }
