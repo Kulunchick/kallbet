@@ -10,34 +10,58 @@
 #
 # Build:  docker compose --profile sidecar build           (target from
 #         KALLBET_AI_TARGET in the shell or .env, default `sidecar`)
+# Cargo features come from the build argument KALLBET_AI_FEATURES (default
+# none). `hltv-impersonate` adds the iOS-impersonating HLTV transport (spec #67,
+# ticket #68): wreq on BoringSSL, compiled from source in the build stage. See
+# docs/deploy.md, "HLTV impersonation build".
 # State lives on the /data volume: the SQLite file, the Valve snapshots in
 # /data/vrs, and $HOME (/data/home) where the CLIs keep their sign-in.
 
 # --- 1. Build the kallbet-ai binary (musl, so it runs on plain Alpine) -------
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev
+ARG KALLBET_AI_FEATURES=""
+# BoringSSL (feature hltv-impersonate) needs cmake, make, a C/C++ compiler,
+# perl, the kernel headers and git (btls-sys patches the vendored BoringSSL
+# with git); bindgen generates its bindings and loads libclang to do so.
+# Installed only when a feature is asked for.
+RUN apk add --no-cache musl-dev \
+ && if [ -n "$KALLBET_AI_FEATURES" ]; then \
+      apk add --no-cache cmake make g++ perl linux-headers clang-dev git; \
+    fi
 WORKDIR /src
 ENV CARGO_PROFILE_RELEASE_STRIP=true
 # Compile the dependencies first, against stub sources, so that a change to our
 # own code does not rebuild them. The root package is only a dev-dependency of
 # the sidecar's tests, but cargo still needs its manifest to be loadable, so its
 # stub sources stay.
+#
+# With features, bindgen dlopen()s libclang from a build script, which a static
+# (crt-static) musl build script cannot do: such a build links dynamically
+# against musl (and libstdc++ for BoringSSL), and the runtime stage adds
+# libstdc++ and libgcc. The default build stays fully static.
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY sidecar/Cargo.toml sidecar/Cargo.toml
-RUN mkdir -p src migrations sidecar/src \
+COPY hltv-client/Cargo.toml hltv-client/Cargo.toml
+RUN mkdir -p src migrations sidecar/src hltv-client/src \
  && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
  && echo 'fn main() {}' > sidecar/src/main.rs && touch sidecar/src/lib.rs \
- && cargo build -p kallbet-ai --release --locked \
- && rm -rf sidecar/src
+ && touch hltv-client/src/lib.rs \
+ && if [ -n "$KALLBET_AI_FEATURES" ]; then export RUSTFLAGS="-C target-feature=-crt-static"; fi \
+ && cargo build -p kallbet-ai --release --locked ${KALLBET_AI_FEATURES:+--features "$KALLBET_AI_FEATURES"} \
+ && rm -rf sidecar/src hltv-client/src
 COPY sidecar/build.rs sidecar/build.rs
 COPY sidecar/migrations sidecar/migrations
 COPY sidecar/src sidecar/src
-RUN touch sidecar/src/main.rs sidecar/src/lib.rs \
- && cargo build -p kallbet-ai --release --locked
+COPY hltv-client/src hltv-client/src
+RUN touch sidecar/src/main.rs sidecar/src/lib.rs hltv-client/src/lib.rs \
+ && if [ -n "$KALLBET_AI_FEATURES" ]; then export RUSTFLAGS="-C target-feature=-crt-static"; fi \
+ && cargo build -p kallbet-ai --release --locked ${KALLBET_AI_FEATURES:+--features "$KALLBET_AI_FEATURES"}
 
 # --- 2. Runtime: the binary only ----------------------------------------------
 FROM alpine:3.21 AS sidecar
+ARG KALLBET_AI_FEATURES=""
 RUN apk add --no-cache ca-certificates \
+ && if [ -n "$KALLBET_AI_FEATURES" ]; then apk add --no-cache libstdc++ libgcc; fi \
  && addgroup -S -g 10002 sidecar && adduser -S -u 10002 -G sidecar -h /data/home sidecar \
  && mkdir -p /data/home /data/vrs && chown -R sidecar:sidecar /data
 COPY --from=build /src/target/release/kallbet-ai /usr/local/bin/kallbet-ai
