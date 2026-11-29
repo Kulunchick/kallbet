@@ -76,6 +76,34 @@ Rollback: `ssh <host>`, then `docker tag kallbet:<previous-tag> kallbet:latest &
 
 Logs: `docker compose logs -f kallbet`.
 
+## HLTV impersonation build
+
+HLTV collection on the server (spec #67) goes only through the shared `hltv-client` crate's iOS-impersonating transport (`wreq` on BoringSSL). It is a Cargo feature, off by default, so the default images do not change:
+
+| Binary | Feature | Image |
+|---|---|---|
+| `kallbet-ai` | `hltv-impersonate` (forwards to `hltv-client/impersonate`) | `Dockerfile.sidecar`, build argument `KALLBET_AI_FEATURES=hltv-impersonate` |
+| `kallbet` | `hltv-impersonate` (same forwarding) | not wired into `Dockerfile` yet: the server has no HLTV collector on this client yet |
+
+To ship it, set `KALLBET_AI_FEATURES=hltv-impersonate` next to `KALLBET_DEPLOY_SIDECAR=true` in `deploy/deploy.env` (or the shell). `deploy.sh` passes it to `docker build --build-arg`. `docker compose --profile sidecar build` on the server reads the same variable from the shell or `/opt/kallbet/.env`. The binary is still copied to `/opt/kallbet` the usual way: `deploy.sh` streams the `kallbet-ai:<sha>` image over ssh, and compose starts it. Then turn collection on in `sidecar.env` (`SIDECAR_HLTV_ENABLED=true`, budget, concurrency, interval: see `deploy/sidecar/sidecar.env.example`).
+
+**Build dependencies (BoringSSL, via `btls-sys`).** BoringSSL is compiled from source by its build script. The Alpine build stage installs these only when `KALLBET_AI_FEATURES` is set:
+
+| Need | Alpine package | Why |
+|---|---|---|
+| CMake and make | `cmake`, `make` | BoringSSL's build |
+| C and C++ compiler, libstdc++ | `g++` (with `musl-dev`) | BoringSSL is C/C++; the binary links `libstdc++` |
+| Perl | `perl` | BoringSSL's assembly generators |
+| Kernel headers | `linux-headers` | BoringSSL's `crypto/` |
+| Git | `git` | `btls-sys` applies its patches to the vendored BoringSSL with `git apply` |
+| libclang | `clang-dev` | `bindgen` generates the Rust bindings and loads libclang at build time |
+
+`bindgen` loads libclang with `dlopen` from a build script, which a statically linked (`crt-static`) musl build script cannot do. A featured build therefore sets `RUSTFLAGS="-C target-feature=-crt-static"`: the binary links dynamically against musl and libstdc++, and the runtime stage adds `libstdc++` and `libgcc` (about 2 MB). The default build stays fully static. Expect the first featured build to take several minutes longer (BoringSSL); the dependency layer is cached after that.
+
+On a workstation (Linux or macOS: cmake, a C++ compiler, perl, clang; Windows: Visual Studio C++ tools, CMake, NASM, LLVM): `cargo build -p kallbet-ai --release --features hltv-impersonate`.
+
+**Stop rule.** The first HTTP 403, 429, `cf-mitigated` header or Cloudflare challenge stops every HLTV request of the sidecar. The stop is kept in `sidecar.db` (`hltv_stops`), so a restart does not resume. The operator sees it in the logs (`alert="hltv_stop"`), in `docker compose --profile sidecar ps` (`kallbet-ai health` is unhealthy while the stop is open and collection is enabled) and with `kallbet-ai hltv status`. With `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID` in `sidecar.env` (both or neither; the token never reaches a log), the sidecar also sends one Telegram message when the stop opens (time, status, reason and the URL path without its query) and one when it is cleared; a failed send is logged and blocks nothing. There is no retry. After checking, clear it: `docker compose --profile sidecar exec sidecar kallbet-ai hltv clear-stop --note "<why>"`. A running sidecar resumes on its next request. `kallbet-ai hltv stops` lists every stop and how it was cleared.
+
 ## Backup and restore
 
 `backup.sh` runs `sqlite3 .backup` inside the running container (safe while the app writes), checks the copy with `PRAGMA integrity_check`, and writes `backups/kallbet-<UTC timestamp>.db.gz` on the host through a `.partial` file, so a failed run leaves no half file. Then it deletes backups older than the retention.

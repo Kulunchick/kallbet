@@ -1,0 +1,28 @@
+[package]
+name = "hltv-client"
+version = "0.1.0"
+edition = "2024"
+description = "Shared, guarded HLTV transport for the KallBet server and the kallbet-ai sidecar (ticket #68)"
+
+[features]
+default = []
+# The iOS TLS/HTTP2-impersonating transport (wreq on BoringSSL). Off by default:
+# building it needs cmake, a C/C++ compiler, perl and libclang (docs/deploy.md,
+# "HLTV impersonation build").
+impersonate = ["dep:wreq", "dep:wreq-util"]
+
+[dependencies]
+async-trait = "0.1.92"
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+hex = "0.4.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "rustls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1.44"
+wreq = { version = "6.0.0-rc.31", optional = true, features = ["gzip", "brotli", "deflate"] }
+wreq-util = { version = "3.0.0-rc.14", optional = true, features = ["emulation"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

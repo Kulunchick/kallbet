@@ -19,14 +19,19 @@ ENV CARGO_PROFILE_RELEASE_STRIP=true
 # our own code does not rebuild them.
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY sidecar/Cargo.toml sidecar/Cargo.toml
-RUN mkdir -p src migrations sidecar/src && touch sidecar/src/lib.rs \
+COPY hltv-client/Cargo.toml hltv-client/Cargo.toml
+RUN mkdir -p src migrations sidecar/src hltv-client/src \
+ && touch sidecar/src/lib.rs hltv-client/src/lib.rs \
  && echo 'fn main() {}' > src/main.rs \
  && touch src/lib.rs \
  && cargo build -p kallbet --release --locked \
  && rm -rf src
 COPY migrations migrations
+# The shared HLTV client (ticket #68), a path dependency of the server.
+COPY hltv-client/src hltv-client/src
 COPY src src
-RUN touch src/main.rs src/lib.rs && cargo build -p kallbet --release --locked
+RUN touch src/main.rs src/lib.rs hltv-client/src/lib.rs \
+ && cargo build -p kallbet --release --locked
 
 # --- 3. Runtime ----------------------------------------------------------------
 FROM alpine:3.21
