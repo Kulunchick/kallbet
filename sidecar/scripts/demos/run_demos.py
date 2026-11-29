@@ -3,7 +3,7 @@
 each .rar/.dem deleted right after its parse. Stop rule: the first stop.json / STOPPED / 403 / 429 / challenge in ANY worker
 stops all workers (no retry, no evasion). Other failures are retried once, then logged. Resumable (log of finished demos).
 Download cap: --cap-bytes (completed + in-flight estimate)."""
-import argparse, csv, os, re, shutil, subprocess, threading, time
+import argparse, csv, json, os, re, shutil, subprocess, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BSDTAR = "C:/Windows/System32/tar.exe"  # overridden by --bsdtar
@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--bsdtar", default=BSDTAR)
     ap.add_argument("--claim-file", help="TSV with a demo_id column: this runner works ONLY these demos (the other runner excludes them)")
     ap.add_argument("--exclude-file", help="TSV with a demo_id column: demos owned by the other runner, never touched here")
+    ap.add_argument("--done-log", action="append", default=[], help="extra run log(s) whose ok demos count as done (e.g. the pulled server log)")
     ap.add_argument("--reverse", action="store_true", help="oldest first")
     ap.add_argument("--min-free-gb", type=float, default=0, help="stop by itself when free space on --tmp drops below this")
     ap.add_argument("--nice", action="store_true", help="prefix child processes with nice -n 19 / ionice -c3 (Linux)")
@@ -43,6 +44,10 @@ def main():
     if a.max:
         rows = rows[: a.max]
     pre = ["nice", "-n", "19", "ionice", "-c3"] if a.nice else []
+    stop_file = os.path.join(a.out, "STOP_RUN.json")
+    if os.path.exists(stop_file):
+        print("STOP_RUN.json present: a previous run hit a block. Not requesting anything.", open(stop_file).read())
+        raise SystemExit(3)
     rdir = os.path.join(a.out, "rounds")
     os.makedirs(rdir, exist_ok=True)
     log_path = os.path.join(a.out, "run_log.tsv")
@@ -52,6 +57,9 @@ def main():
             total += float(r["rar_bytes"] or 0)
             if r["status"] == "ok":
                 done.add(r["demo_id"])
+    for extra in a.done_log:
+        if os.path.exists(extra):
+            done |= {r["demo_id"] for r in csv.DictReader(open(extra, encoding="utf8"), delimiter="	") if r["status"] == "ok"}
     todo = [r for r in rows if r["demo_id"] not in done]
     new = not os.path.exists(log_path)
     logf = open(log_path, "a", encoding="utf8", newline="")
@@ -71,7 +79,7 @@ def main():
         os.makedirs(wdir, exist_ok=True)
         while True:
             with lock:
-                if state["stop"]:
+                if state["stop"] or os.path.exists(stop_file):
                     return
                 if state["total"] + (state["inflight"] + 1) * 0.7e9 >= a.cap_bytes:
                     state["capped"] = True
@@ -88,7 +96,7 @@ def main():
             status, rar_bytes, dl_s, ex_s, ps_s, nmaps, nrounds = "", 0, 0.0, 0.0, 0.0, 0, 0
             for attempt in (1, 2):
                 status = "ok"
-                if os.path.exists(os.path.join(wdir, "stop.json")):
+                if os.path.exists(os.path.join(wdir, "stop.json")) or os.path.exists(stop_file):
                     status = "STOP"
                     break
                 idf = os.path.join(wdir, f"id-{did}.tsv")
@@ -113,6 +121,7 @@ def main():
                 if "STOPPED" in p.stdout or os.path.exists(os.path.join(wdir, "stop.json")):
                     with lock:
                         state["stop"] = f"demo {did}: {(p.stdout + p.stderr).strip()[-300:]}"
+                        json.dump({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": state["stop"]}, open(stop_file, "w"))
                     status = "STOP"
                     break
                 if p.returncode != 0 or not os.path.exists(rar):
