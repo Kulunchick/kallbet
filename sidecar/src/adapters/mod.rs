@@ -2,6 +2,7 @@ pub mod backtest;
 pub mod baseline;
 pub mod context;
 pub mod debate;
+pub mod feature_store;
 pub mod hltv_research;
 pub mod http;
 pub mod lab;
