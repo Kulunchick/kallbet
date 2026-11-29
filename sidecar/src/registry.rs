@@ -59,7 +59,17 @@ impl Sidecar {
             )?,
             policy: Arc::new(ConfiguredPolicy),
         };
+        let hltv = adapters::hltv::HltvSettings::from_env()?;
+        let monitor = crate::monitoring::Monitor {
+            probe: Arc::new(crate::monitoring::health::SqliteProbe::new(audit.db.clone())),
+            budget: crate::monitoring::HltvBudget {
+                enabled: hltv.enabled,
+                daily_budget: hltv.daily_budget,
+            },
+            telegram: hltv.telegram.map(adapters::hltv::TelegramAlert::new),
+        };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
+        sidecar.monitor = Some(monitor);
         sidecar.promotions = promotions;
         sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;

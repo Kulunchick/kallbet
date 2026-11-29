@@ -1,0 +1,65 @@
+{
+  "title": "Forecaster and collector monitoring",
+  "loading": "Loading…",
+  "updated": "Report received {{at}}",
+  "noReport": "The sidecar has not sent a report yet.",
+  "hltv": {
+    "title": "HLTV collection",
+    "state": "State",
+    "states": { "off": "Off", "active": "Active", "stopped": "Stopped" },
+    "stopped": "Stopped at {{at}} after HTTP {{status}} ({{reason}}) on {{path}}. Nothing is requested until the operator clears the stop.",
+    "budgetToday": "Requests today: {{spent}} of {{budget}}",
+    "recent": "Last days"
+  },
+  "collectors": {
+    "name": "Collector",
+    "state": "State",
+    "last": "Last success",
+    "lag": "Lag / allowed",
+    "states": {
+      "ok": "Current",
+      "stale": "Behind",
+      "stopped": "Stopped",
+      "never": "No run yet",
+      "not_configured": "Not reporting"
+    }
+  },
+  "health": {
+    "title": "Collector health",
+    "featureStore": "Feature store",
+    "table": "Table",
+    "rows": "Rows",
+    "newest": "Newest finished",
+    "noStore": "No feature-store tables yet."
+  },
+  "forecaster": {
+    "title": "Live forecaster vs the anchor",
+    "window": "Window",
+    "windows": { "rolling_30d": "Last 30 days", "all_time": "All time" },
+    "empty": "No forecasts in this window.",
+    "counts": "{{forecasts}} forecasts, {{scored}} scored",
+    "fallbackRate": "anchor fallback {{rate}}",
+    "reasons": {
+      "missing_inputs": "missing inputs",
+      "no_model_file": "no model file",
+      "feature_order": "feature order",
+      "invalid_model": "invalid model"
+    },
+    "noScored": "No finished Matches scored yet.",
+    "metric": "Metric",
+    "model": "Model",
+    "anchor": "Anchor",
+    "difference": "Model − anchor",
+    "interval": "90% interval",
+    "n": "Matches",
+    "paired": "{{n}} on both",
+    "accuracy": "Accuracy",
+    "logLoss": "Log-loss",
+    "needMore": "needs 30 Matches",
+    "intervalNote": "Interval: bootstrap over Matches, shown from 30 Matches on both. Lower log-loss is better.",
+    "reliability": "Reliability: P(team A wins), 10 bins",
+    "bin": "Predicted",
+    "predicted": "Mean predicted",
+    "observed": "Observed"
+  }
+}

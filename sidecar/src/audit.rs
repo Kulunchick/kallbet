@@ -5,6 +5,10 @@ pub struct Audit {
     pub(crate) db: SqlitePool,
 }
 impl Audit {
+    /// The SQLite pool of the sidecar's file, for read-only monitoring probes.
+    pub fn pool(&self) -> SqlitePool {
+        self.db.clone()
+    }
     pub async fn open(path: &Path) -> Result<Self> {
         let db = SqlitePool::connect_with(
             SqliteConnectOptions::new()
