@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::io::Read;
 
 use flate2::read::GzDecoder;
+use kallbet_ai::forecaster::{Forecaster, LGBM, LOGREG, expected_features};
 use kallbet_ai::forecaster_features::store::{
     FeatureRequest, FeatureRows, FeatureStore, HltvRecord, Observation, PageFacts, PlayedMap,
     ResultRow, VrsEstimate,
@@ -71,7 +72,7 @@ fn archived_matches_and_hypothetical_pairings_match_python() {
         columns,
         cases,
     } = Fixture::load();
-    assert_eq!(columns, *P3_ALL);
+    assert_eq!(columns, P3_ALL);
     assert_eq!(
         cases
             .iter()
@@ -98,7 +99,7 @@ fn archived_matches_and_hypothetical_pairings_match_python() {
         same_features(
             &case.expected,
             &p3_all(&case.request, &rows),
-            P3_ALL.as_slice(),
+            P3_ALL,
             &context,
         );
         let expected: Vec<_> = rw_indices.iter().map(|&i| case.expected[i]).collect();
@@ -179,4 +180,50 @@ async fn future_rows_are_invisible_at_the_store_seam() {
     let hypothetical = p3_all(&later, &rows);
     rows.pages.clear();
     assert_eq!(p3_all(&later, &rows), hypothetical);
+}
+
+/// The feature computation and `Forecaster::load` share one column order: the
+/// rows #70 computes (whose order the Python fixture pins column by column)
+/// are in the order the exported models were trained on and are checked
+/// against at load.
+#[test]
+fn computed_rows_are_in_the_models_feature_order() {
+    let Fixture {
+        history: mut rows,
+        columns,
+        cases,
+    } = Fixture::load();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forecaster");
+    type Compute = fn(&FeatureRequest, &FeatureRows) -> Vec<f64>;
+    let sets: [(&str, &[&str], Compute); 2] = [(LGBM, P3_ALL, p3_all), (LOGREG, P3_RW, p3_rw)];
+    for (name, computed, compute) in sets {
+        let model = Forecaster::load(&dir.join(format!("{name}.json"))).unwrap();
+        let model_order: Vec<_> = model.features().iter().map(|f| f.name).collect();
+        assert_eq!(computed, model_order, "{name}");
+        let code_order: Vec<_> = expected_features(name)
+            .unwrap()
+            .iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(computed, code_order, "{name}");
+        // Python's column order for the computed rows contains the set in order.
+        let python: Vec<_> = columns
+            .iter()
+            .filter(|c| computed.contains(&c.as_str()))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(computed, python, "{name}");
+        // A sample is enough here: the parity test covers every case's values.
+        let hypothetical = cases.iter().filter(|c| c.request.match_id.is_none());
+        for case in cases.iter().take(5).chain(hypothetical) {
+            rows.market = case.market.clone();
+            rows.vrs = case.vrs.clone();
+            rows.pages = case.pages.clone();
+            let row = compute(&case.request, &rows);
+            assert_eq!(row.len(), model_order.len(), "{name} {:?}", case.request);
+            if row.iter().all(|v| v.is_finite()) {
+                model.predict(&row).unwrap();
+            }
+        }
+    }
 }

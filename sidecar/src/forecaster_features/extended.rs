@@ -6,66 +6,11 @@ use serde_json::Value;
 use crate::Format;
 
 use super::store::{FeatureRequest, FeatureRows, HltvRecord};
-use super::{DAY, P3_RW, logit, p3_rw, page, series_probability};
+use super::{DAY, P3_ALL, logit, p3_rw, page, series_probability};
 
-const EXTRA: &[&str] = &[
-    "rank_diff",
-    "rank_log_ratio",
-    "rank_mom28_diff",
-    "rank_mom84_diff",
-    "has_rank",
-    "owf_diff",
-    "top20_diff",
-    "pm_team_share",
-    "pm_team_last5",
-    "pm_team_streak",
-    "pm_team_margin",
-    "pm_core_share",
-    "pm_core_last5",
-    "pm_core_streak",
-    "pm_core_margin",
-    "pm_n_min",
-    "has_past",
-    "hh_share",
-    "hh_weighted",
-    "hh_n",
-    "pl_rating_diff",
-    "pl_swing_diff",
-    "pl_eadr_diff",
-    "pl_min_diff",
-    "pl_spread_diff",
-    "pl_cover_min",
-    "mp_edge",
-    "mp_series_logit",
-    "mp_depth_diff",
-    "mp_player_edge",
-    "mp_vetoes_min",
-    "ct_rate_diff",
-    "t_rate_diff",
-    "ct_rating_diff",
-    "t_rating_diff",
-    "standin_diff",
-    "coach_sub_diff",
-    "any_standin",
-    "shared_diff",
-    "tenure_diff",
-    "igl_diff",
-    "igl_same_diff",
-    "st_elim",
-    "st_adv",
-    "st_decider",
-    "st_playoff",
-    "st_final",
-    "has_stage",
-    "elim_x_anchor",
-    "playoff_x_anchor",
-    "bo1_x_anchor",
-    "bo5_x_anchor",
-];
-
+/// `p3_all` is `p3_rw` with the extended columns inserted after its first
+/// `BASELINE_LEN` (through `bo5`); `p3_all_extends_p3_rw` checks the lists.
 const BASELINE_LEN: usize = 24;
-pub static P3_ALL: LazyLock<Vec<&'static str>> =
-    LazyLock::new(|| [&P3_RW[..BASELINE_LEN], EXTRA, &P3_RW[BASELINE_LEN..]].concat());
 
 fn array(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
@@ -664,5 +609,22 @@ pub fn p3_all(request: &FeatureRequest, rows: &FeatureRows) -> Vec<f64> {
     out.extend(history.roster(keys, lineups, cutoff));
     out.extend(stakes(pre, request.format, out[0]));
     out.extend(tail);
+    debug_assert_eq!(out.len(), P3_ALL.len());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::P3_RW;
+    use super::{BASELINE_LEN, P3_ALL};
+
+    #[test]
+    fn p3_all_extends_p3_rw() {
+        assert_eq!(P3_RW[BASELINE_LEN - 1], "bo5");
+        assert_eq!(P3_ALL[..BASELINE_LEN], P3_RW[..BASELINE_LEN]);
+        assert_eq!(
+            P3_ALL[P3_ALL.len() - (P3_RW.len() - BASELINE_LEN)..],
+            P3_RW[BASELINE_LEN..]
+        );
+    }
 }

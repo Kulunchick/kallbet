@@ -6,47 +6,17 @@ pub mod store;
 use std::collections::{BTreeMap, HashMap};
 use store::{FeatureRequest, FeatureRows, FeatureStore, Observation};
 
+use crate::forecaster::features::{LGBM_EXT_FEATURES, LOGREG_EXT_FEATURES, feature_names};
 use crate::{Format, vrs::series_probability};
 
 const DAY: i64 = 86_400_000_000;
 
-pub const P3_RW: &[&str] = &[
-    "logit_anchor",
-    "logit_market",
-    "has_market",
-    "logit_vrs",
-    "has_vrs",
-    "vrs_points_diff",
-    "elo_diff",
-    "elo_logit",
-    "elo_n_min",
-    "map_elo_diff",
-    "map_elo_series_logit",
-    "map_pool_diff",
-    "map_pool_n",
-    "form10_diff",
-    "round_diff15",
-    "h2h_share",
-    "h2h_n",
-    "rest_diff",
-    "load7_diff",
-    "is_lan",
-    "venue_form_diff",
-    "bo1",
-    "bo3",
-    "bo5",
-    "rw_log_ratio",
-    "rw_rank_diff",
-    "rw_points_log_ratio",
-    "rw_unranked_diff",
-    "rw_has_page",
-    "tier_s",
-    "tier_a",
-    "tier_b",
-    "tier_c",
-    "tier_bc_x_anchor",
-    "tier_c_x_anchor",
-];
+/// Column names of [`p3_rw`]'s row, in order: the logreg-ext model's
+/// columns, from the one list in [`crate::forecaster::features`].
+pub const P3_RW: &[&str] = &feature_names(&LOGREG_EXT_FEATURES);
+
+/// Column names of [`p3_all`]'s row, in order: the lgbm-ext model's columns.
+pub const P3_ALL: &[&str] = &feature_names(&LGBM_EXT_FEATURES);
 
 pub async fn compute_rw<S: FeatureStore>(
     store: &S,
@@ -55,7 +25,7 @@ pub async fn compute_rw<S: FeatureStore>(
     Ok(p3_rw(request, &store.feature_rows(request).await?))
 }
 
-pub use extended::{P3_ALL, p3_all};
+pub use extended::p3_all;
 
 pub async fn compute_all<S: FeatureStore>(
     store: &S,
@@ -273,5 +243,6 @@ pub fn p3_rw(request: &FeatureRequest, rows: &FeatureRows) -> Vec<f64> {
         f64::from(matches!(tier, Some("b" | "c"))) * la,
         f64::from(tier == Some("c")) * la,
     ]);
+    debug_assert_eq!(out.len(), P3_RW.len());
     out
 }

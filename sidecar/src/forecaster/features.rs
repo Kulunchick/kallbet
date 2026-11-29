@@ -1,9 +1,11 @@
 //! The feature order each forecaster expects, as the research code builds it
 //! (`kbml.features.SETS`: `p3_all` for lgbm-ext, `p3_rw` for logreg-ext).
 //!
-//! A model file whose feature order or antisymmetric flags differ from these
-//! lists is refused at load: the live feature computation emits rows in this
-//! order, so a reordered model would read the wrong columns silently.
+//! These lists are the one source of feature names and order: the feature
+//! computation (`crate::forecaster_features::{P3_RW, P3_ALL}`) takes its
+//! column names from them, and a model file whose feature order or
+//! antisymmetric flags differ from them is refused at load, so a reordered
+//! model cannot read the wrong columns silently.
 
 /// A feature column: its name, and whether swapping the two teams negates it
 /// (antisymmetric, `anti` in the research code) or leaves it unchanged.
@@ -25,6 +27,17 @@ const fn plain(name: &'static str) -> Feature {
         name,
         antisymmetric: false,
     }
+}
+
+/// The names of `features`, in order (usable in a `const`).
+pub const fn feature_names<const N: usize>(features: &[Feature; N]) -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut i = 0;
+    while i < N {
+        names[i] = features[i].name;
+        i += 1;
+    }
+    names
 }
 
 /// lgbm-ext (`p3_all`).
