@@ -1,4 +1,6 @@
-//! Ticket #28 owns this adapter family and its registration.
+//! Ticket #28 owns this adapter family and its registration; #74 adds the
+//! forecaster path (`forecast.rs`).
+mod forecast;
 mod playoffs;
 mod step;
 mod swiss;
@@ -157,8 +159,42 @@ impl PickemSolver for MonteCarloPickemSolver {
         let mut rng = (self.rng_factory)();
         self.solve_with_rng(stage, ratings, cutoff, &mut *rng)
     }
+
+    /// Swiss: `plan.runs` simulations on every core with the forecaster's
+    /// series probabilities, the slip by `plan.strategy`. Playoffs: as `solve`.
+    fn solve_forecast(
+        &self,
+        stage: &AsOf<Value>,
+        ratings: &[AsOf<PairwiseProbability>],
+        series: &[AsOf<SeriesProbability>],
+        plan: ForecastPlan,
+        cutoff: Instant,
+    ) -> Result<Option<SolvedPickem>> {
+        let stage_val = stage.at(cutoff)?;
+        for rating in ratings {
+            rating.at(cutoff)?;
+        }
+        for cell in series {
+            cell.at(cutoff)?;
+        }
+        check_no_mid_stage_leak(stage_val, cutoff)?;
+        if stage_val["stage"]["kind"].as_str() == Some("swiss") {
+            let seed = (self.rng_factory)().next_u64();
+            return forecast::solve_swiss_forecast(stage, ratings, series, plan, cutoff, seed);
+        }
+        Ok(self
+            .solve(stage, ratings, cutoff)?
+            .map(|payload| SolvedPickem {
+                payload,
+                forecast: None,
+            }))
+    }
 }
 
+pub use forecast::{
+    DEFAULT_RUNS, PickemForecast, PickemForecastConfig, Roles, StageMatrix, SwissOutcomes,
+    TARGET, build_matrix, choose_slip, rationale, simulate_swiss, slip_value, stage_formats,
+};
 pub use step::{SubmittedPickem, submitted_pickems};
 pub(crate) use step::invert_series_prob;
 
