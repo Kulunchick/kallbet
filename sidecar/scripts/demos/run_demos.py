@@ -6,7 +6,7 @@ Download cap: --cap-bytes (completed + in-flight estimate)."""
 import argparse, csv, os, re, shutil, subprocess, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BSDTAR = "C:/Windows/System32/tar.exe"
+BSDTAR = "C:/Windows/System32/tar.exe"  # overridden by --bsdtar
 COLS = ["panda_id", "hltv_match_id", "demo_id", "scheduled_at", "rar_bytes", "download_s", "extract_s", "parse_s", "maps", "rounds",
         "worker", "finished_at", "status"]
 
@@ -22,10 +22,27 @@ def main():
     ap.add_argument("--cap-bytes", type=float, default=350e9)
     ap.add_argument("--max", type=int, default=0)
     ap.add_argument("--ios-version", default="17.2.1")
+    ap.add_argument("--bsdtar", default=BSDTAR)
+    ap.add_argument("--claim-file", help="TSV with a demo_id column: this runner works ONLY these demos (the other runner excludes them)")
+    ap.add_argument("--exclude-file", help="TSV with a demo_id column: demos owned by the other runner, never touched here")
+    ap.add_argument("--reverse", action="store_true", help="oldest first")
+    ap.add_argument("--min-free-gb", type=float, default=0, help="stop by itself when free space on --tmp drops below this")
+    ap.add_argument("--nice", action="store_true", help="prefix child processes with nice -n 19 / ionice -c3 (Linux)")
     a = ap.parse_args()
     rows = list(csv.DictReader(open(a.selection, encoding="utf8"), delimiter="\t"))
+    def ids_of(path):
+        return {r["demo_id"] for r in csv.DictReader(open(path, encoding="utf8"), delimiter="	")}
+    if a.claim_file:
+        mine = ids_of(a.claim_file)
+        rows = [r for r in rows if r["demo_id"] in mine]
+    if a.exclude_file:
+        other = ids_of(a.exclude_file)
+        rows = [r for r in rows if r["demo_id"] not in other]
+    if a.reverse:
+        rows = rows[::-1]
     if a.max:
         rows = rows[: a.max]
+    pre = ["nice", "-n", "19", "ionice", "-c3"] if a.nice else []
     rdir = os.path.join(a.out, "rounds")
     os.makedirs(rdir, exist_ok=True)
     log_path = os.path.join(a.out, "run_log.tsv")
@@ -61,6 +78,9 @@ def main():
                     return
                 if state["i"] >= len(todo):
                     return
+                if a.min_free_gb and shutil.disk_usage(a.tmp).free / 1e9 < a.min_free_gb:
+                    state["stop"] = f"free space below {a.min_free_gb} GB"
+                    return
                 r = todo[state["i"]]
                 state["i"] += 1
                 state["inflight"] += 1
@@ -77,7 +97,7 @@ def main():
                 t0 = time.time()
                 waited = 0
                 while True:
-                    p = subprocess.run([a.collector, "hltv-collect", "--demo-ids", idf, "--out", wdir, "--min-interval-secs", "6",
+                    p = subprocess.run(pre + [a.collector, "hltv-collect", "--demo-ids", idf, "--out", wdir, "--min-interval-secs", "6",
                                         "--ios-version", a.ios_version, "--max-requests", "4"], capture_output=True, text=True)
                     txt = (p.stdout + p.stderr).lower()
                     blocked = "STOPPED" in p.stdout or os.path.exists(os.path.join(wdir, "stop.json"))
@@ -105,7 +125,7 @@ def main():
                 os.makedirs(ex)
                 with plock:
                     t1 = time.time()
-                    q = subprocess.run([BSDTAR, "-xf", rar, "-C", ex], capture_output=True, text=True)
+                    q = subprocess.run(pre + [a.bsdtar, "-xf", rar, "-C", ex], capture_output=True, text=True)
                     ex_s = time.time() - t1
                     dems = sorted(f for f in os.listdir(ex) if f.endswith(".dem"))
                     if q.returncode != 0 or not dems:
@@ -116,7 +136,7 @@ def main():
                         for f in dems:
                             m = re.search(r"-m(\d+)-", f)
                             mn = m.group(1) if m else str(dems.index(f) + 1)
-                            z = subprocess.run([a.python, "-I", os.path.join(HERE, "parse_demo.py"), os.path.join(ex, f), rdir,
+                            z = subprocess.run(pre + [a.python, "-I", os.path.join(HERE, "parse_demo.py"), os.path.join(ex, f), rdir,
                                                 "--match-id", r["panda_id"], "--demo-id", did, "--map-no", mn],
                                                capture_output=True, text=True)
                             if z.returncode != 0:
