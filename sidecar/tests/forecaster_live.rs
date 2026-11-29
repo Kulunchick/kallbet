@@ -118,7 +118,7 @@ async fn forecaster_picks_equal_the_python_predictions_on_fixture_matches() {
     assert_eq!(picks.cases.len(), cases.len());
     let forecasters = VARIANTS.map(|(variant, name)| {
         let forecaster = LiveForecaster::load(variant, &models(), "s");
-        assert!(forecaster.identity.starts_with(&format!("{name}/")));
+        assert!(forecaster.identity().starts_with(&format!("{name}/")));
         (forecaster, name)
     });
     let (mut compared, mut missing, mut max_error) = (0, 0, 0.0_f64);

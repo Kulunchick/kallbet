@@ -16,6 +16,7 @@
 pub mod features;
 mod lightgbm;
 pub mod live;
+pub mod models;
 
 use crate::Result;
 use chrono::{DateTime, Utc};
@@ -42,6 +43,9 @@ struct Metadata {
     version: u32,
     name: String,
     cutoff: DateTime<Utc>,
+    /// When the retrain job (#71) published it; the #65 exporter omits it.
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
     features: Vec<String>,
     antisymmetric: Vec<bool>,
     training_rows: u64,
@@ -70,6 +74,7 @@ pub struct Forecaster {
     identity: String,
     name: String,
     cutoff: DateTime<Utc>,
+    created_at: Option<DateTime<Utc>>,
     training_rows: u64,
     data_sha256: String,
     features: &'static [Feature],
@@ -228,6 +233,7 @@ impl Forecaster {
             identity: format!("{}/{}", meta.name, crate::digest(&bytes)),
             name: meta.name,
             cutoff: meta.cutoff,
+            created_at: meta.created_at,
             training_rows: meta.training_rows,
             data_sha256: meta.data_sha256,
             features,
@@ -248,6 +254,11 @@ impl Forecaster {
     /// Only Matches whose result was known strictly before this instant trained the model.
     pub fn cutoff(&self) -> DateTime<Utc> {
         self.cutoff
+    }
+
+    /// When the retrain job published it (`None` for a #65 export).
+    pub fn created_at(&self) -> Option<DateTime<Utc>> {
+        self.created_at
     }
 
     pub fn training_rows(&self) -> u64 {

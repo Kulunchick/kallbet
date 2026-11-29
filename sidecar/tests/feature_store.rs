@@ -67,6 +67,7 @@ fn result(match_id: i64, teams: [&str; 2], cutoff: i64, finished_at: i64) -> Fin
         match_id,
         tournament_id: None,
         serie_id: None,
+        event: None,
         tier: Some("b".into()),
         teams: teams.map(side),
         format: Some(Format::Bo3),
@@ -147,6 +148,7 @@ async fn load_fixture(store: &SqliteFeatureStore, rows: &FeatureRows, cases: &[C
             match_id: r.match_id,
             tournament_id: None,
             serie_id: None,
+            event: None,
             tier: None,
             teams: [side(&r.teams[0]), side(&r.teams[1])],
             format: None,
@@ -291,6 +293,83 @@ async fn the_parity_fixture_gives_the_same_features_read_back_from_sqlite() {
 #[ignore = "slow: all 155 fixture cases"]
 async fn the_parity_fixture_round_trips_all_cases() {
     round_trip(|_, _| true).await;
+}
+
+/// The retrain job's matrix (#71) is the live feature code's: every 50th
+/// archived fixture Match, dumped from SQLite as a training row, has the
+/// fixture's Python features (p3_all, and p3_rw by name), its label and
+/// stays out of the dump at a cutoff before its finish.
+#[tokio::test]
+async fn the_training_dump_gives_the_fixture_features() {
+    use kallbet_ai::adapters::feature_store::training;
+    let bytes = include_bytes!("fixtures/forecaster/features.json.gz");
+    let mut json = Vec::new();
+    GzDecoder::new(bytes.as_slice())
+        .read_to_end(&mut json)
+        .unwrap();
+    let Fixture { history, cases, .. } = serde_json::from_slice(&json).unwrap();
+    let (_dir, store) = open().await;
+    load_fixture(&store, &history, &cases).await;
+    let results: HashMap<i64, _> = history.results.iter().map(|r| (r.match_id, r)).collect();
+    // The fixture's Matches carry no format or tier; the picked ones get the request's.
+    let picked: Vec<(&Case, FinishedMatch)> = cases
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 50 == 0)
+        .filter_map(|(_, c)| {
+            let r = results.get(&c.request.match_id?)?;
+            (r.cutoff == c.request.cutoff && r.teams == c.request.teams).then(|| {
+                let m = FinishedMatch {
+                    match_id: r.match_id,
+                    tournament_id: None,
+                    serie_id: Some(9_000 + r.match_id % 7),
+                    event: Some("Fixture League Season".into()),
+                    tier: c.request.tier.clone(),
+                    teams: [side(&r.teams[0]), side(&r.teams[1])],
+                    format: Some(c.request.format),
+                    scheduled_at: None,
+                    begin_at: None,
+                    cutoff: r.cutoff,
+                    a_won: r.a_won,
+                    scores: r.scores,
+                    finished_at: Some(r.finished_at),
+                };
+                (c, m)
+            })
+        })
+        .collect();
+    assert!(picked.len() >= 3, "{} fixture Matches picked", picked.len());
+    let rows: Vec<_> = picked.iter().map(|(_, m)| m.clone()).collect();
+    store.upsert_matches(&rows, 2).await.unwrap();
+    let ids: HashSet<i64> = rows.iter().map(|m| m.match_id).collect();
+    let last = rows.iter().filter_map(|m| m.finished_at).max().unwrap();
+    let dump = training::dump(&store, last + 1, Some(&ids), 2).await.unwrap();
+    assert_eq!(dump.format, training::DUMP_FORMAT);
+    assert_eq!(dump.columns.p3_all, P3_ALL);
+    assert_eq!(dump.columns.p3_rw, P3_RW);
+    assert_eq!(dump.rows.len(), picked.len());
+    let rw: Vec<_> = P3_RW
+        .iter()
+        .map(|name| P3_ALL.iter().position(|c| c == name).unwrap())
+        .collect();
+    for row in &dump.rows {
+        let (case, m) = picked
+            .iter()
+            .find(|(_, m)| m.match_id == row.match_id)
+            .unwrap();
+        let context = format!("dump row {}", row.match_id);
+        let nan = |v: &[Option<f64>]| v.iter().map(|x| x.unwrap_or(f64::NAN)).collect::<Vec<_>>();
+        same_features(&case.expected, &nan(&row.p3_all), P3_ALL, &context);
+        let expected: Vec<_> = rw.iter().map(|&i| case.expected[i]).collect();
+        same_features(&expected, &nan(&row.p3_rw), P3_RW, &context);
+        assert_eq!(row.a_won, m.a_won);
+        assert_eq!(row.cutoff, m.cutoff);
+        assert_eq!(row.event_id, m.serie_id.unwrap());
+        assert!(!row.qualifier);
+    }
+    // A Match finished at or after the dump's cutoff is no training row.
+    let dump = training::dump(&store, last, Some(&ids), 1).await.unwrap();
+    assert_eq!(dump.rows.len(), picked.len() - 1);
 }
 
 // ------------------------------------------------------------------ AsOf at the SQLite seam

@@ -104,6 +104,25 @@ On a workstation (Linux or macOS: cmake, a C++ compiler, perl, clang; Windows: V
 
 **Stop rule.** The first HTTP 403, 429, `cf-mitigated` header or Cloudflare challenge stops every HLTV request of the sidecar. The stop is kept in `sidecar.db` (`hltv_stops`), so a restart does not resume. The operator sees it in the logs (`alert="hltv_stop"`), in `docker compose --profile sidecar ps` (`kallbet-ai health` is unhealthy while the stop is open and collection is enabled) and with `kallbet-ai hltv status`. With `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID` in `sidecar.env` (both or neither; the token never reaches a log), the sidecar also sends one Telegram message when the stop opens (time, status, reason and the URL path without its query) and one when it is cleared; a failed send is logged and blocks nothing. There is no retry. After checking, clear it: `docker compose --profile sidecar exec sidecar kallbet-ai hltv clear-stop --note "<why>"`. A running sidecar resumes on its next request. `kallbet-ai hltv stops` lists every stop and how it was cleared.
 
+## Forecaster retraining
+
+Only needed when a bot runs the `Forecaster` policy (ticket #72) with `"models": "/data/forecaster/models"`. The job (ticket #71) retrains `lgbm-ext` and `logreg-ext` from the sidecar's feature store and publishes versioned model files that the running sidecar picks up on its next tick, without a restart. Nothing here is deployed yet; these are the steps.
+
+How it runs: `kallbet-retrain.timer` starts `retrain.sh` hourly. The script asks the sidecar `kallbet-ai feature-store retrain-due` (due when there is no model, when the newest is 7 days old, or when a tier S/A Event that is no qualifier has had no result for 24 h and finished after the newest model's cutoff) and stops there unless it is due. Then the sidecar container writes the training matrix (`feature-store dump`: every finished Match with the Rust p3_all / p3_rw features, label and Event) to `forecaster/dump.json`, and the host runs the Python job (`retrain/retrain_forecaster.py`, dependencies pinned with hashes in `uv.lock`) under `nice 19` / idle I/O. A model whose walk-forward validation log-loss is worse than the anchor's, or worse than the previous model's by more than 0.01, is refused: nothing is published, the unit exits 3 (shown as failed), the bots keep the model they have, and the next hourly check finds the job due again. Published models: `forecaster/models/<variant>/<version>/`, the 5 newest kept per variant.
+
+The dump computes each Match's features from the whole history, so it grows with the store: expect minutes to tens of minutes for the full archive (it runs inside the sidecar container, under its 512 MB limit; lower `--threads` in `retrain.sh` if memory is tight).
+
+Once, on the server (as the deploy user, in `/opt/kallbet`):
+
+1. Install `uv` for the deploy user (`curl -LsSf https://astral.sh/uv/install.sh | sh`, or the distribution package). The job's Python (3.12) and packages are fetched on the first run from `uv.lock`.
+2. Copy the job from a checkout of this repository: `retrain.sh`, `kallbet-retrain.service` and `kallbet-retrain.timer` from `deploy/sidecar/`, and `sidecar/scripts/retrain/{pyproject.toml,uv.lock,.python-version,retrain_forecaster.py}` into `/opt/kallbet/retrain/`. For example from your machine: `scp deploy/sidecar/retrain.sh deploy/sidecar/kallbet-retrain.* <host>:/opt/kallbet/` and `scp sidecar/scripts/retrain/{pyproject.toml,uv.lock,.python-version,retrain_forecaster.py} <host>:/opt/kallbet/retrain/`.
+3. Create the bind-mounted directory, writable by the container user (uid 10002): `mkdir -p forecaster/models && sudo chown 10002:"$(id -g)" forecaster forecaster/models && sudo chmod 2775 forecaster forecaster/models`, so the container writes the dump and the host job (through the group) the models. Recreate the sidecar so it gets the new mount: `docker compose --profile sidecar up -d sidecar`.
+4. Seed the feature store once (ticket #69): `docker compose --profile sidecar exec sidecar kallbet-ai feature-store backfill --db /data/sidecar.db --archive <archive>` (or let the collectors fill it).
+5. First run by hand, and read its output: `./retrain.sh --force`. Check `ls forecaster/models/*/` and, in the metadata JSON of each version, `validation` (walk-forward log-loss, the anchor's, Matches, Events).
+6. Install the timer: adjust `User=` and `WorkingDirectory=` in the service if your deploy user or directory differ, then `sudo cp kallbet-retrain.service kallbet-retrain.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now kallbet-retrain.timer`. Check with `systemctl list-timers kallbet-retrain.timer` and `journalctl -u kallbet-retrain`.
+
+What the sidecar does with a new version: at the start of every tick it re-reads the models directory when anything in it changed and takes, per variant, the newest version that loads. A version that does not (missing file, feature order differing from the code's, LightGBM checksum mismatch, invalid parameters) is passed over and the model in use is kept; the reason is logged (`forecaster model file not used`) and recorded in the dossier fact (`forecaster.model_notes`). With no valid model at all the anchor decides and the Rationale says why (#72). To roll back, delete the newest version directory.
+
 ## Backup and restore
 
 `backup.sh` runs `sqlite3 .backup` inside the running container (safe while the app writes), checks the copy with `PRAGMA integrity_check`, and writes `backups/kallbet-<UTC timestamp>.db.gz` on the host through a `.partial` file, so a failed run leaves no half file. Then it deletes backups older than the retention.
@@ -126,4 +145,5 @@ ls backups/                                   # pick a file
 - Add the Caddy site block (with the Caddyfile backup first) and reload Caddy.
 - Make sure the DNS record for `kallbet.kulunchick.tech` exists and is proxied through Cloudflare.
 - Install the backup cron line.
+- Optional, with a `Forecaster` bot: install the forecaster retrain job and its timer ("Forecaster retraining" above).
 - BotFather: send `/setdomain` to the bot and give it `kallbet.kulunchick.tech`. Telegram login does not work until this is done (ticket #19).

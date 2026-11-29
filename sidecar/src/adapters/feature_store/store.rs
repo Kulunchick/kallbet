@@ -72,6 +72,8 @@ pub struct FinishedMatch {
     pub match_id: i64,
     pub tournament_id: Option<i64>,
     pub serie_id: Option<i64>,
+    /// The Event title, "<league> <serie full name>" (qualifiers are named so).
+    pub event: Option<String>,
     pub tier: Option<String>,
     pub teams: [Side; 2],
     pub format: Option<Format>,
@@ -82,6 +84,22 @@ pub struct FinishedMatch {
     pub scores: Option<[i32; 2]>,
     /// The reported finish, if after the start: `None` is never read.
     pub finished_at: Option<Timestamp>,
+}
+
+/// A stored finished Match as the retrain dump reads it (#71).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMatch {
+    pub match_id: i64,
+    pub serie_id: Option<i64>,
+    pub tournament_id: Option<i64>,
+    pub event: Option<String>,
+    pub tier: Option<String>,
+    /// Team keys, in stored order.
+    pub teams: [String; 2],
+    pub format: Format,
+    pub cutoff: Timestamp,
+    pub finished_at: Timestamp,
+    pub a_won: bool,
 }
 
 /// A parsed HLTV match record, ready to store.
@@ -229,7 +247,7 @@ impl SqliteFeatureStore {
             let mut q = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO fs_matches(match_id, tournament_id, serie_id, tier, team_a_id, team_a, team_a_key,
                     team_b_id, team_b, team_b_key, format, scheduled_at, begin_at, cutoff, a_won, score_a, score_b,
-                    finished_at, fetched_at) ",
+                    finished_at, fetched_at, event) ",
             );
             q.push_values(chunk, |mut b, m| {
                 b.push_bind(m.match_id)
@@ -250,7 +268,8 @@ impl SqliteFeatureStore {
                     .push_bind(m.scores.map(|s| s[0]))
                     .push_bind(m.scores.map(|s| s[1]))
                     .push_bind(m.finished_at)
-                    .push_bind(fetched_at);
+                    .push_bind(fetched_at)
+                    .push_bind(m.event.clone());
             });
             q.push(
                 " ON CONFLICT(match_id) DO UPDATE SET tournament_id=excluded.tournament_id,
@@ -259,7 +278,8 @@ impl SqliteFeatureStore {
                     team_b=excluded.team_b, team_b_key=excluded.team_b_key, format=excluded.format,
                     scheduled_at=excluded.scheduled_at, begin_at=excluded.begin_at, cutoff=excluded.cutoff,
                     a_won=excluded.a_won, score_a=excluded.score_a, score_b=excluded.score_b,
-                    finished_at=excluded.finished_at, fetched_at=excluded.fetched_at",
+                    finished_at=excluded.finished_at, fetched_at=excluded.fetched_at,
+                    event=coalesce(excluded.event, fs_matches.event)",
             );
             q.build().execute(&mut *tx).await?;
         }
@@ -836,6 +856,111 @@ impl SqliteFeatureStore {
         Ok(h)
     }
 
+    /// The request's own rows: market and Valve observations and pre-match
+    /// pages (what `feature_rows` adds to the shared history).
+    async fn own_rows(
+        &self,
+        request: &FeatureRequest,
+        history: &History,
+    ) -> Result<FeatureRows, StoreError> {
+        let visible = |at: Timestamp| at < request.cutoff;
+        let mut rows = FeatureRows::default();
+        for (at, value, flip) in self.observations(ObservationKind::Market, request).await? {
+            let p = value
+                .as_f64()
+                .ok_or_else(|| StoreError::Invalid("market value".into()))?;
+            rows.market.push(Observation {
+                observed_at: at,
+                value: if flip { 1.0 - p } else { p },
+            });
+        }
+        for (at, value, flip) in self.observations(ObservationKind::Vrs, request).await? {
+            let mut v: VrsEstimate = serde_json::from_value(value)?;
+            if flip {
+                v.series_p = 1.0 - v.series_p;
+                v.points.reverse();
+            }
+            rows.vrs.push(Observation {
+                observed_at: at,
+                value: v,
+            });
+        }
+        if let Some((at, points)) = history.vrs.iter().rev().find(|(at, _)| visible(*at)) {
+            let [a, b] = request.teams.each_ref().map(|t| points.get(t).copied());
+            if let (Some(a), Some(b)) = (a, b) {
+                let p = crate::vrs::map_probability(a, b);
+                rows.vrs.push(Observation {
+                    observed_at: *at,
+                    value: VrsEstimate {
+                        series_p: crate::vrs::series_probability(p, request.format),
+                        points: [a, b],
+                    },
+                });
+            }
+        }
+        rows.pages = self.pages(request, history).await?;
+        Ok(rows)
+    }
+
+    /// Feature rows for many requests at once (the retrain dump, #71): the
+    /// whole stored history once, and each request's own rows. The history
+    /// holds rows at or after a request's cutoff too; the feature engine
+    /// reads only rows strictly before it, so `shared` + `own[i]` gives the
+    /// features `feature_rows(&requests[i])` gives.
+    pub async fn batch_rows(
+        &self,
+        requests: &[FeatureRequest],
+    ) -> Result<(FeatureRows, Vec<FeatureRows>), StoreError> {
+        let history = self.history().await?;
+        let shared = FeatureRows {
+            results: history.results.clone(),
+            hltv: history.hltv.clone(),
+            ranking_weeks: history.weeks.clone(),
+            rank_badges: history.badges.clone(),
+            ..FeatureRows::default()
+        };
+        let mut own = Vec::with_capacity(requests.len());
+        for request in requests {
+            own.push(self.own_rows(request, &history).await?);
+        }
+        Ok((shared, own))
+    }
+
+    /// Every stored finished Match with a known finish and format, in finish
+    /// order: the retrain job's candidate training rows (#71).
+    pub async fn finished_matches(&self) -> Result<Vec<StoredMatch>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT match_id, serie_id, tournament_id, event, tier, team_a_key, team_b_key, format,
+                    cutoff, finished_at, a_won
+             FROM fs_matches WHERE finished_at IS NOT NULL AND format IS NOT NULL
+             ORDER BY finished_at, match_id",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let format: String = row.get(7);
+                Ok(StoredMatch {
+                    match_id: row.get(0),
+                    serie_id: row.get(1),
+                    tournament_id: row.get(2),
+                    event: row.get(3),
+                    tier: row.get(4),
+                    teams: [row.get(5), row.get(6)],
+                    format: match format.as_str() {
+                        "bo1" => Format::Bo1,
+                        "bo3" => Format::Bo3,
+                        "bo5" => Format::Bo5,
+                        other => return Err(StoreError::Invalid(format!("format {other}"))),
+                    },
+                    cutoff: row.get(8),
+                    finished_at: row.get(9),
+                    a_won: row.get(10),
+                })
+            })
+            .collect()
+    }
+
     async fn observations(
         &self,
         kind: ObservationKind,
@@ -1077,40 +1202,10 @@ impl FeatureStore for SqliteFeatureStore {
                 .collect(),
             ..FeatureRows::default()
         };
-        for (at, value, flip) in self.observations(ObservationKind::Market, request).await? {
-            let p = value
-                .as_f64()
-                .ok_or_else(|| StoreError::Invalid("market value".into()))?;
-            rows.market.push(Observation {
-                observed_at: at,
-                value: if flip { 1.0 - p } else { p },
-            });
-        }
-        for (at, value, flip) in self.observations(ObservationKind::Vrs, request).await? {
-            let mut v: VrsEstimate = serde_json::from_value(value)?;
-            if flip {
-                v.series_p = 1.0 - v.series_p;
-                v.points.reverse();
-            }
-            rows.vrs.push(Observation {
-                observed_at: at,
-                value: v,
-            });
-        }
-        if let Some((at, points)) = history.vrs.iter().rev().find(|(at, _)| visible(*at)) {
-            let [a, b] = request.teams.each_ref().map(|t| points.get(t).copied());
-            if let (Some(a), Some(b)) = (a, b) {
-                let p = crate::vrs::map_probability(a, b);
-                rows.vrs.push(Observation {
-                    observed_at: *at,
-                    value: VrsEstimate {
-                        series_p: crate::vrs::series_probability(p, request.format),
-                        points: [a, b],
-                    },
-                });
-            }
-        }
-        rows.pages = self.pages(request, &history).await?;
+        let own = self.own_rows(request, &history).await?;
+        rows.market = own.market;
+        rows.vrs = own.vrs;
+        rows.pages = own.pages;
         Ok(rows)
     }
 }
