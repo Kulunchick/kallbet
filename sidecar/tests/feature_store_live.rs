@@ -400,14 +400,31 @@ async fn a_missing_pre_match_page_changes_the_forecast_by() {
     };
     // Read only: no migration is run on the file.
     let pool = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true),
     )
     .await
     .unwrap();
     let store = SqliteFeatureStore::new(pool);
-    let cutoff_model = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap().timestamp_micros();
-    let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap().timestamp_micros();
-    let rows: Vec<(i64, i64, String, String, Option<String>, Option<String>, bool)> = sqlx::query_as(
+    let cutoff_model = Utc
+        .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp_micros();
+    let from = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp_micros();
+    type Scored = (
+        i64,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+    let rows: Vec<Scored> = sqlx::query_as(
         "SELECT m.match_id, m.cutoff, m.team_a_key, m.team_b_key, m.format, m.tier, m.a_won
          FROM fs_matches m
          WHERE m.finished_at IS NOT NULL AND m.cutoff >= ? AND m.format IS NOT NULL
@@ -418,8 +435,16 @@ async fn a_missing_pre_match_page_changes_the_forecast_by() {
     .fetch_all(store.pool())
     .await
     .unwrap();
-    let forecasters = [Variant::LgbmExt, Variant::LogregExt]
-        .map(|v| LiveForecaster::load(v, &models(), "s"));
+    // The models scored directly on the two feature vectors (p3_rw is a
+    // subset of p3_all), so each Match walks its history only twice.
+    let lgbm = kallbet_ai::forecaster::Forecaster::load(&models().join("lgbm-ext.json")).unwrap();
+    let logreg =
+        kallbet_ai::forecaster::Forecaster::load(&models().join("logreg-ext.json")).unwrap();
+    let all = kallbet_ai::forecaster_features::P3_ALL;
+    let rw: Vec<usize> = kallbet_ai::forecaster_features::P3_RW
+        .iter()
+        .map(|n| all.iter().position(|c| c == n).unwrap())
+        .collect();
     #[derive(Default)]
     struct Tally {
         n: usize,
@@ -431,10 +456,11 @@ async fn a_missing_pre_match_page_changes_the_forecast_by() {
     let mut tallies: std::collections::BTreeMap<String, Tally> = Default::default();
     let ll = |p: f64, won: bool| -((if won { p } else { 1.0 - p }).clamp(1e-12, 1.0)).ln();
     let mut sample = 0usize;
+    let mut scored = 0usize;
     for (id, cutoff, a, b, format, tier, a_won) in rows {
         let oos = cutoff >= cutoff_model;
         sample += usize::from(!oos);
-        if !oos && sample % 6 != 0 {
+        if !oos && !sample.is_multiple_of(20) {
             continue;
         }
         let format = match format.as_deref() {
@@ -442,29 +468,51 @@ async fn a_missing_pre_match_page_changes_the_forecast_by() {
             Some("bo5") => Format::Bo5,
             _ => Format::Bo3,
         };
-        let request = FeatureRequest { match_id: Some(id), cutoff, teams: [a, b], format, tier: tier.clone() };
+        let request = FeatureRequest {
+            match_id: Some(id),
+            cutoff,
+            teams: [a, b],
+            format,
+            tier: tier.clone(),
+        };
         let with = store.rows(&request).await.unwrap();
         if with.pages.is_empty() {
             continue;
         }
         let mut without = with.clone();
         without.pages.clear();
-        let mut ps = [[0.0; 2]; 2];
-        let mut ok = true;
-        for (m, f) in forecasters.iter().enumerate() {
-            match (f.forecast_rows(&request, &with), f.forecast_rows(&request, &without)) {
-                (Ok(x), Ok(y)) => ps[m] = [x, y],
-                _ => ok = false,
-            }
-        }
-        if !ok {
-            continue;
-        }
         let x = kallbet_ai::forecaster_features::p3_all(&request, &with);
         let y = kallbet_ai::forecaster_features::p3_all(&request, &without);
+        let sub = |v: &[f64]| rw.iter().map(|&i| v[i]).collect::<Vec<_>>();
+        let score = |m: &kallbet_ai::forecaster::Forecaster, v: &[f64]| {
+            m.predict(v)
+                .ok()
+                .map(|p| p.symmetric)
+                .filter(|p| p.is_finite())
+        };
+        let (Some(l0), Some(l1), Some(r0), Some(r1)) = (
+            score(&lgbm, &x),
+            score(&lgbm, &y),
+            score(&logreg, &sub(&x)),
+            score(&logreg, &sub(&y)),
+        ) else {
+            continue;
+        };
+        let ps = [[l0, l1], [r0, r1]];
+        scored += 1;
+        if scored.is_multiple_of(25) {
+            eprintln!("coverage: {scored} Matches scored");
+        }
         let tier = tier.unwrap_or_else(|| "-".into());
-        let group = if oos { "after cutoff" } else { "2026 sample (in-sample)" };
-        for key in [format!("{group}: all tiers"), format!("{group}: tier {tier}")] {
+        let group = if oos {
+            "after cutoff"
+        } else {
+            "2026 sample (in-sample)"
+        };
+        for key in [
+            format!("{group}: all tiers"),
+            format!("{group}: tier {tier}"),
+        ] {
             let t = tallies.entry(key).or_default();
             t.n += 1;
             for m in 0..2 {
@@ -500,6 +548,10 @@ async fn a_missing_pre_match_page_changes_the_forecast_by() {
     for (set, t) in &tallies {
         let mut changed: Vec<_> = t.changed.iter().collect();
         changed.sort_by(|a, b| b.1.cmp(a.1));
-        println!("{set}: {} p3_all features change without the page: {:?}", changed.len(), &changed[..changed.len().min(40)]);
+        println!(
+            "{set}: {} p3_all features change without the page: {:?}",
+            changed.len(),
+            &changed[..changed.len().min(40)]
+        );
     }
 }
