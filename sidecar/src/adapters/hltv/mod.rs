@@ -10,7 +10,10 @@
 //!   clear-stop`).
 //! - [`OperatorAlert`]: the stop is logged at `error` with the clear command,
 //!   and `kallbet-ai health` (the container's HEALTHCHECK) turns unhealthy
-//!   while it is open, so `docker compose ps` shows it.
+//!   while it is open, so `docker compose ps` shows it. With
+//!   `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID`
+//!   it also sends a Telegram message when a stop opens and when it is
+//!   cleared ([`telegram`]).
 //! - [`HltvScheduler`]: the guarded client plus [`hltv_client::run_batch`]
 //!   for collectors (ticket #69 onwards) to hand their pages to.
 //!
@@ -19,8 +22,10 @@
 
 pub mod cli;
 mod store;
+pub mod telegram;
 
 pub use store::{SqliteGuardStore, StopRow};
+pub use telegram::{TelegramAlert, TelegramAlertConfig};
 
 use crate::{Audit, Clock, Result};
 use async_trait::async_trait;
@@ -48,6 +53,9 @@ pub struct HltvSettings {
     /// `SIDECAR_HLTV_IOS_VERSION` (`MAJOR.MINOR.PATCH`); unset picks one per
     /// process start.
     pub ios_version: Option<IosVersion>,
+    /// `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID`:
+    /// where the stop alert also goes (off when unset).
+    pub telegram: Option<TelegramAlertConfig>,
 }
 
 impl Default for HltvSettings {
@@ -58,6 +66,7 @@ impl Default for HltvSettings {
             concurrency: DEFAULT_CONCURRENCY,
             min_interval: Duration::from_secs(DEFAULT_MIN_INTERVAL_SECS),
             ios_version: None,
+            telegram: None,
         }
     }
 }
@@ -108,6 +117,7 @@ impl HltvSettings {
                 REMOTE_MIN_INTERVAL_SECS..=3600,
             )?),
             ios_version,
+            telegram: TelegramAlertConfig::from_lookup(get)?,
         })
     }
 
@@ -139,9 +149,22 @@ impl hltv_client::Clock for ClockAdapter {
     }
 }
 
-/// The operator alert of a stop: an `error` line with what to do. The stop
-/// is also open in the database, which `kallbet-ai health` reports.
-pub struct OperatorAlert;
+/// The operator alert of a stop: an `error` line with what to do, and a
+/// Telegram message when configured (sent in the background: a slow or failed
+/// send never holds up the stop). The stop is also open in the database, which
+/// `kallbet-ai health` reports.
+#[derive(Default)]
+pub struct OperatorAlert {
+    pub telegram: Option<Arc<TelegramAlert>>,
+}
+
+impl OperatorAlert {
+    pub fn new(settings: &HltvSettings) -> Self {
+        Self {
+            telegram: settings.telegram.clone().map(|c| Arc::new(TelegramAlert::new(c))),
+        }
+    }
+}
 
 /// The text the operator sees, in the log and from `kallbet-ai health`.
 pub fn alert_text(stop: &StopRecord) -> String {
@@ -162,6 +185,12 @@ impl StopAlert for OperatorAlert {
             "{}",
             alert_text(stop)
         );
+        if let Some(telegram) = &self.telegram {
+            let (telegram, text) = (telegram.clone(), telegram::stop_message(stop));
+            tokio::spawn(async move {
+                telegram.send(&text).await;
+            });
+        }
     }
 }
 
@@ -183,7 +212,7 @@ impl HltvScheduler {
             ios,
             http,
             Arc::new(SqliteGuardStore::from_audit(audit)),
-            Arc::new(OperatorAlert),
+            Arc::new(OperatorAlert::new(settings)),
             clock,
             Arc::new(TokioPause),
         )

@@ -101,6 +101,12 @@ pub async fn run_with(
         }
         Action::ClearStop { note } => {
             let cleared = store.clear_stop(now, note).await?;
+            // Tell the operator's chat as well; a failed send is only logged.
+            if let (Some(config), Some(last)) = (&settings.telegram, cleared.last()) {
+                super::TelegramAlert::new(config.clone())
+                    .send(&super::telegram::cleared_message(&last.stop, now, note))
+                    .await;
+            }
             if cleared.is_empty() {
                 "hltv: no open stop".into()
             } else {

@@ -12,7 +12,7 @@ use hltv_client::{
 use kallbet_ai::{
     Clock, Instant,
     adapters::hltv::{
-        HltvScheduler, HltvSettings, SqliteGuardStore,
+        HltvScheduler, HltvSettings, OperatorAlert, SqliteGuardStore, TelegramAlertConfig,
         cli::{self, Action, Options},
     },
 };
@@ -317,4 +317,181 @@ fn production_wiring_needs_the_impersonating_build() {
     }
     let err = hltv_client::build_transport("https://www.hltv.org", 17).err().unwrap();
     assert!(err.to_string().contains("hltv-impersonate"), "{err}");
+}
+
+// ---------------------------------------------------------------- Telegram alert
+
+/// A stand-in for the Bot API: records `(path, body)` and answers `status`.
+async fn fake_telegram(status: u16) -> (String, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+    use axum::{Router, body::Bytes, http::{StatusCode, Uri}, routing::post};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/{*rest}",
+        post(move |uri: Uri, body: Bytes| {
+            let log = log.clone();
+            async move {
+                let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                log.lock().unwrap().push((uri.path().to_string(), json));
+                (StatusCode::from_u16(status).unwrap(), "{}")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, seen)
+}
+
+fn telegram_settings(api_base: &str) -> HltvSettings {
+    HltvSettings {
+        telegram: Some(TelegramAlertConfig {
+            bot_token: "123:fake-token".into(),
+            chat_id: "-1001".into(),
+            api_base: api_base.into(),
+        }),
+        ..settings(400)
+    }
+}
+
+async fn wait_for(seen: &Mutex<Vec<(String, serde_json::Value)>>, n: usize) {
+    for _ in 0..500 {
+        if seen.lock().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("expected {n} Telegram messages, got {:?}", seen.lock().unwrap());
+}
+
+#[tokio::test]
+async fn telegram_gets_one_message_when_a_stop_opens_and_one_when_it_is_cleared() {
+    let (base, seen) = fake_telegram(200).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sidecar.db");
+    let clock = clock();
+    let s = telegram_settings(&base);
+    let stop_url = "https://www.hltv.org/matches/3/x?token=abc#frag";
+    let http = Arc::new(Scripted {
+        statuses: HashMap::from([(stop_url.to_string(), 429)]),
+        ..Default::default()
+    });
+    let scheduler = HltvScheduler::new(
+        &s,
+        IosVersion { major: 17, minor: 2, patch: 1 },
+        http,
+        Arc::new(SqliteGuardStore::open(&db).await.unwrap()),
+        Arc::new(OperatorAlert::new(&s)),
+        clock.clone(),
+        Arc::new(NoPause),
+    )
+    .unwrap();
+    let jobs = vec![(url(1), 1), (stop_url.to_string(), 3), (url(4), 4)];
+    let report = scheduler.run(jobs, Arc::new(Pages::default())).await;
+    assert_eq!(report.stopped.unwrap().status, 429);
+    // A later refused request does not alert again.
+    assert!(scheduler.client().fetch(&url(5)).await.is_err());
+    wait_for(&seen, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (path, body) = &seen[0];
+        assert_eq!(path, "/bot123:fake-token/sendMessage");
+        assert_eq!(body["chat_id"], "-1001");
+        let text = body["text"].as_str().unwrap();
+        assert!(text.contains("STOPPED at 2026-11-29 12:00:00 UTC"), "{text}");
+        assert!(text.contains("HTTP 429 (rate limited (429)) on /matches/3/x."), "{text}");
+        assert!(!text.contains("token=abc") && !text.contains("hltv.org"), "{text}");
+    }
+
+    let store = SqliteGuardStore::open(&db).await.unwrap();
+    let options = Options {
+        action: Action::ClearStop { note: "checked".into() },
+        db: None,
+    };
+    let out = cli::run_with(&options, &store, &s, clock.as_ref()).await.unwrap();
+    assert!(out.contains("cleared 1 stop"), "{out}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let text = seen[1].1["text"].as_str().unwrap();
+    assert!(text.contains("cleared at 2026-11-29 12:00:00 UTC: checked"), "{text}");
+    assert!(text.contains("HTTP 429 on /matches/3/x)"), "{text}");
+    drop(seen);
+}
+
+#[tokio::test]
+async fn clearing_with_nothing_open_sends_nothing() {
+    let (base, seen) = fake_telegram(200).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteGuardStore::open(&dir.path().join("sidecar.db")).await.unwrap();
+    let options = Options {
+        action: Action::ClearStop { note: "x".into() },
+        db: None,
+    };
+    let out = cli::run_with(&options, &store, &telegram_settings(&base), clock().as_ref())
+        .await
+        .unwrap();
+    assert_eq!(out, "hltv: no open stop");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_telegram_never_blocks_the_stop_or_the_clear() {
+    for base in [fake_telegram(500).await.0, "http://127.0.0.1:9".to_string()] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sidecar.db");
+        let clock = clock();
+        let s = telegram_settings(&base);
+        let http = Arc::new(Scripted {
+            statuses: HashMap::from([(url(1), 403)]),
+            ..Default::default()
+        });
+        let scheduler = HltvScheduler::new(
+            &s,
+            IosVersion { major: 17, minor: 2, patch: 1 },
+            http,
+            Arc::new(SqliteGuardStore::open(&db).await.unwrap()),
+            Arc::new(OperatorAlert::new(&s)),
+            clock.clone(),
+            Arc::new(NoPause),
+        )
+        .unwrap();
+        assert!(matches!(scheduler.client().fetch(&url(1)).await, Err(GuardError::Stopped(_))));
+        let store = SqliteGuardStore::open(&db).await.unwrap();
+        assert!(store.open_stop().await.unwrap().is_some());
+        let out = cli::run_with(
+            &Options { action: Action::ClearStop { note: "x".into() }, db: None },
+            &store,
+            &s,
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("cleared 1 stop"), "{base}: {out}");
+        assert!(store.open_stop().await.unwrap().is_none());
+    }
+}
+
+#[test]
+fn telegram_settings_are_both_or_neither_and_never_shown() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    };
+    assert_eq!(HltvSettings::from_lookup(&env(&[])).unwrap().telegram, None);
+    let s = HltvSettings::from_lookup(&env(&[
+        ("SIDECAR_ALERT_TELEGRAM_BOT_TOKEN", "999:very-secret"),
+        ("SIDECAR_ALERT_TELEGRAM_CHAT_ID", "42"),
+    ]))
+    .unwrap();
+    let t = s.telegram.clone().unwrap();
+    assert_eq!((t.bot_token.as_str(), t.chat_id.as_str()), ("999:very-secret", "42"));
+    assert_eq!(t.api_base, "https://api.telegram.org");
+    assert!(!format!("{s:?}").contains("very-secret"));
+    for one in [
+        &[("SIDECAR_ALERT_TELEGRAM_BOT_TOKEN", "999:x")][..],
+        &[("SIDECAR_ALERT_TELEGRAM_CHAT_ID", "42")],
+    ] {
+        assert!(HltvSettings::from_lookup(&env(one)).is_err());
+    }
 }
