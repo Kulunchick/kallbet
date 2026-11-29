@@ -1,0 +1,17 @@
+# The forecaster retrain job (ticket #71). Install: docs/deploy.md,
+# the forecaster retraining section. Exit 3 = a model was refused (nothing published):
+# the unit then shows as failed until the next good run.
+[Unit]
+Description=KallBet forecaster retrain (when due)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/opt/kallbet
+ExecStart=/opt/kallbet/retrain.sh
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=150%
+TimeoutStartSec=3h

@@ -88,6 +88,11 @@ impl Sidecar {
         let now = self.ports.clock.now();
         let mut submitted = 0;
         let mut error = None;
+        // A model the retrain job (#71) published since the last tick is
+        // picked up here; one that does not load keeps the model in use.
+        for forecaster in self.forecasters.values() {
+            forecaster.refresh();
+        }
         for bot in &self.bots {
             match self.tick_bot(bot, now).await {
                 Ok(n) => submitted += n,
@@ -367,13 +372,18 @@ impl Sidecar {
                 }
                 Criterion::Forecaster(forecaster, ..) => {
                     if !live.available {
-                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, model = %forecaster.identity,
+                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, model = %forecaster.identity(),
                             live_data = %live_data, "no forecast; deciding from the anchor");
                     }
-                    serde_json::json!({"forecaster": {
-                        "model": forecaster.identity,
+                    let notes = forecaster.notes();
+                    let mut fact = serde_json::json!({"forecaster": {
+                        "model": forecaster.identity(),
                         "live_data": live_data,
-                    }})
+                    }});
+                    if !notes.is_empty() {
+                        fact["forecaster"]["model_notes"] = serde_json::json!(notes);
+                    }
+                    fact
                 }
             };
             facts.push(fact);

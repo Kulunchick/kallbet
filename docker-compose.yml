@@ -83,6 +83,10 @@ services:
       # Valve snapshots, filled by deploy/sidecar/fetch-vrs.sh (read at start-up).
       - ./vrs:/data/vrs:ro
       - ./sidecar.json:/config/sidecar.json:ro
+      # The forecaster's training dump and published models (ticket #71):
+      # written by the retrain job on the host (deploy/sidecar/retrain.sh),
+      # read by a `Forecaster` bot (`models`: /data/forecaster/models).
+      - ./forecaster:/data/forecaster
     depends_on:
       kallbet:
         condition: service_healthy

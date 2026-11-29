@@ -22,6 +22,17 @@ fn instant(v: &Value) -> Option<Instant> {
     v.as_str()?.parse().ok()
 }
 
+/// The research Event title of a PandaScore Match: "<league> <serie full
+/// name>" (as the replay archive's `ReplayStage::event`).
+fn event_title(row: &Value) -> Option<String> {
+    let title = format!(
+        "{} {}",
+        row["league"]["name"].as_str().unwrap_or(""),
+        row["serie"]["full_name"].as_str().unwrap_or("")
+    );
+    Some(title.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
 /// A PandaScore Match object (`/csgo/matches/*`, `/tournaments/<id>/matches`)
 /// as a stored result, when it is a scored finish: status `finished`, no
 /// forfeit, a winner among its two opponents, a Bo1/3/5 format, scheduled
@@ -68,6 +79,7 @@ pub fn finished_match(row: &Value) -> Option<FinishedMatch> {
         match_id: row["id"].as_i64()?,
         tournament_id: row["tournament_id"].as_i64(),
         serie_id: row["serie_id"].as_i64(),
+        event: event_title(row),
         tier: row["tournament"]["tier"]
             .as_str()
             .map(|t| t.trim().to_lowercase())
@@ -93,6 +105,7 @@ pub fn finished_match_from_replay(
         match_id: g.id,
         tournament_id: Some(stage.id),
         serie_id: Some(stage.event_id),
+        event: Some(stage.event.clone()).filter(|e| !e.is_empty()),
         tier: stage.tier.clone(),
         teams: [
             Side::named(Some(g.team_a.id), &g.team_a.name),

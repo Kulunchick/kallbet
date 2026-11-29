@@ -1,0 +1,13 @@
+# Checks hourly whether a retrain is due (`kallbet-ai feature-store
+# retrain-due`: weekly, or after a tier S/A Event finished). Most runs end at
+# the check.
+[Unit]
+Description=Hourly KallBet forecaster retrain check
+
+[Timer]
+OnCalendar=*-*-* *:41:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

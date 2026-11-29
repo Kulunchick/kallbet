@@ -9,6 +9,7 @@
 //!   ranking, pre-match views and records through `HltvPageSource`, in
 //!   production `GuardedPages` over the shared client of ticket #68).
 //! - `backfill`: the one-time import of the research archive.
+//! - `training`: the retrain job's training matrix and schedule (#71).
 //! - `cli`: `kallbet-ai feature-store ...`.
 //!
 //! Nothing here is wired into the live bots: the default profile is unchanged.
@@ -18,5 +19,6 @@ pub mod collect;
 pub mod hltv_pages;
 pub mod records;
 pub mod store;
+pub mod training;
 
 pub use store::SqliteFeatureStore;

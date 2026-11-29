@@ -7,11 +7,16 @@
 //! missing inputs, no model file, or a model whose feature order differs from
 //! the code's.
 //!
+//! The models come from a directory the retrain job (#71) publishes into
+//! ([`super::models`]): the newest version that loads, re-read on change by
+//! [`LiveForecaster::refresh`] (every tick), keeping the model in use when a
+//! new one fails to load.
+//!
 //! [`LiveForecaster::pairwise`] is the Pick'em hook (#74): P(A beats B) for
 //! any two teams and a format at a cutoff, a hypothetical pairing (no Match
 //! page, so page features take the missing-data path).
 
-use super::{Forecaster, LGBM, LOGREG, LoadProblem};
+use super::{Forecaster, LGBM, LOGREG, LoadError, LoadProblem, models};
 use crate::adapters::lab::MatchView;
 use crate::catchup::{Calibration, Input, ProbabilityInput};
 use crate::forecaster_features::store::{FeatureRequest, FeatureRows, FeatureStore, Observation};
@@ -21,7 +26,8 @@ use crate::team_names::team_key;
 use crate::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 /// Which forecaster a bot runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -149,14 +155,28 @@ impl FeatureStore for NoFeatureStore {
 }
 
 /// A bot's forecaster: its variant, and its models or why they did not load.
+/// The models are re-read when the models directory changes
+/// ([`Self::refresh`]); a model that fails to load then keeps the one in use.
 pub struct LiveForecaster {
     variant: Variant,
     /// Event tier of the Leagues' Matches (`s`, `a`, `b`, `c`): the Match list
     /// does not carry it.
     tier: String,
-    models: std::result::Result<Vec<Forecaster>, Fallback>,
+    dir: PathBuf,
+    state: RwLock<Arc<Models>>,
+}
+
+/// What a bot's forecaster has loaded: one model per name of the variant.
+struct Models {
+    /// The models in [`Variant::models`] order, or why the anchor decides.
+    models: std::result::Result<Vec<Arc<Forecaster>>, Fallback>,
+    /// Per name: the loaded model, or why there is none.
+    each: Vec<std::result::Result<Arc<Forecaster>, Fallback>>,
     /// `variant/<model identities>`, recorded in the dossier.
-    pub identity: String,
+    identity: String,
+    /// Newer files passed over, and models kept after a failed reload.
+    notes: Vec<String>,
+    fingerprint: String,
 }
 
 /// One forecast: the forecaster's probability for team A, or why there is none.
@@ -183,46 +203,138 @@ fn logit(p: f64) -> f64 {
     (p / (1.0 - p)).ln()
 }
 
-impl LiveForecaster {
-    /// Reads the variant's model files (`<dir>/lgbm-ext.json`, `<dir>/logreg-ext.json`).
-    /// A model that does not load is not a start-up error: the bot then
-    /// decides every Match from the anchor and says why.
-    pub fn load(variant: Variant, dir: &Path, tier: &str) -> Self {
-        let models: std::result::Result<Vec<_>, _> = variant
+fn fallback(e: LoadError) -> Fallback {
+    let detail = e.message;
+    match e.problem {
+        LoadProblem::NoModelFile => Fallback::NoModelFile(detail),
+        LoadProblem::FeatureOrder => Fallback::FeatureOrder(detail),
+        LoadProblem::Invalid => Fallback::InvalidModel(detail),
+    }
+}
+
+impl Models {
+    /// Reads the newest valid model of each name; where none loads and
+    /// `previous` holds one, keeps it.
+    fn read(variant: Variant, dir: &Path, previous: Option<&Models>) -> Self {
+        let fingerprint = models::fingerprint(dir, variant.models());
+        let mut notes = vec![];
+        let each: Vec<_> = variant
             .models()
             .iter()
-            .map(|name| {
-                Forecaster::load(&dir.join(format!("{name}.json"))).map_err(|e| {
-                    let detail = e.message.clone();
-                    match e.problem {
-                        LoadProblem::NoModelFile => Fallback::NoModelFile(detail),
-                        LoadProblem::FeatureOrder => Fallback::FeatureOrder(detail),
-                        LoadProblem::Invalid => Fallback::InvalidModel(detail),
+            .enumerate()
+            .map(|(i, name)| {
+                let loaded = models::load_newest(dir, name);
+                for e in &loaded.rejected {
+                    notes.push(format!("passed over: {e}"));
+                }
+                match (loaded.model, previous.map(|p| &p.each[i])) {
+                    (Ok(model), _) => Ok(Arc::new(model)),
+                    (Err(e), Some(Ok(kept))) => {
+                        notes.push(format!("kept {}: {e}", kept.identity()));
+                        Ok(kept.clone())
                     }
-                })
+                    (Err(e), _) => Err(fallback(e)),
+                }
             })
             .collect();
-        if let Err(why) = &models {
-            tracing::warn!(variant = variant.label(), reason = %why, "forecaster model not loaded; the anchor will decide");
-        }
+        let models: std::result::Result<Vec<_>, _> = each.iter().cloned().collect();
         let identity = match &models {
             Ok(models) => format!(
                 "{}/{}",
                 variant.label(),
                 models
                     .iter()
-                    .map(Forecaster::identity)
+                    .map(|m| m.identity())
                     .collect::<Vec<_>>()
                     .join("+")
             ),
             Err(_) => format!("{}/unavailable", variant.label()),
         };
         Self {
+            models,
+            each,
+            identity,
+            notes,
+            fingerprint,
+        }
+    }
+}
+
+impl LiveForecaster {
+    /// Reads the variant's newest valid models from `dir` ([`models`]:
+    /// `<dir>/<name>/<version>/`, or a flat `<dir>/lgbm-ext.json`,
+    /// `<dir>/logreg-ext.json`). A model that does not load is not a
+    /// start-up error: the bot then decides every Match from the anchor and
+    /// says why.
+    pub fn load(variant: Variant, dir: &Path, tier: &str) -> Self {
+        let models = Models::read(variant, dir, None);
+        let forecaster = Self {
             variant,
             tier: tier.to_owned(),
-            models,
-            identity,
+            dir: dir.to_owned(),
+            state: RwLock::new(Arc::new(models)),
+        };
+        forecaster.log(None);
+        forecaster
+    }
+
+    fn current(&self) -> Arc<Models> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn log(&self, before: Option<&str>) {
+        let now = self.current();
+        let variant = self.variant.label();
+        for note in &now.notes {
+            tracing::warn!(variant, dir = %self.dir.display(), note = %note, "forecaster model file not used");
         }
+        match &now.models {
+            Err(why) => {
+                tracing::warn!(variant, reason = %why, "forecaster model not loaded; the anchor will decide")
+            }
+            Ok(_) if before != Some(now.identity.as_str()) => {
+                tracing::info!(variant, model = %now.identity, previous = ?before, "forecaster model loaded")
+            }
+            Ok(_) => {}
+        }
+    }
+
+    /// Re-reads the models when the directory changed since the last read
+    /// (a publish, a removal, a rewrite). A name whose new files do not load
+    /// keeps the model in use, and the reason is logged and kept in
+    /// [`Self::notes`]. Returns whether the models in use changed.
+    pub fn refresh(&self) -> bool {
+        let before = self.current();
+        if models::fingerprint(&self.dir, self.variant.models()) == before.fingerprint {
+            return false;
+        }
+        let after = Models::read(self.variant, &self.dir, Some(&before));
+        let changed = after.identity != before.identity;
+        *self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(after);
+        self.log(Some(&before.identity));
+        changed
+    }
+
+    /// `variant/<model identities>` (or `variant/unavailable`), recorded in the dossier.
+    pub fn identity(&self) -> String {
+        self.current().identity.clone()
+    }
+
+    /// Why newer model files were passed over or a model was kept after a
+    /// failed reload (empty when the newest files are in use).
+    pub fn notes(&self) -> Vec<String> {
+        self.current().notes.clone()
+    }
+
+    /// The models in use, in [`Variant::models`] order.
+    pub fn models(&self) -> std::result::Result<Vec<Arc<Forecaster>>, Fallback> {
+        self.current().models.clone()
     }
 
     pub fn variant(&self) -> Variant {
@@ -231,7 +343,7 @@ impl LiveForecaster {
 
     /// The model's version: its training cutoff (each model's, if they differ).
     pub fn version(&self) -> Option<String> {
-        let models = self.models.as_ref().ok()?;
+        let models = self.models().ok()?;
         let mut dates: Vec<String> = models
             .iter()
             .map(|m| m.cutoff().format("%Y-%m-%d").to_string())
@@ -256,7 +368,7 @@ impl LiveForecaster {
     /// the feature computation reads only rows observed strictly before the
     /// request's cutoff.
     pub fn forecast_rows(&self, request: &FeatureRequest, rows: &FeatureRows) -> Forecast {
-        let models = self.models.as_ref().map_err(Clone::clone)?;
+        let models = self.models()?;
         for team in &request.teams {
             let known = rows
                 .results
@@ -269,7 +381,7 @@ impl LiveForecaster {
             }
         }
         let mut ps = Vec::with_capacity(models.len());
-        for model in models {
+        for model in &models {
             let row = match model.name() {
                 LGBM => p3_all(request, rows),
                 _ => p3_rw(request, rows),
@@ -298,9 +410,7 @@ impl LiveForecaster {
 
     /// [`Self::forecast_rows`] with the rows the store gives.
     pub async fn forecast(&self, store: &dyn FeatureSource, request: &FeatureRequest) -> Forecast {
-        if let Err(why) = &self.models {
-            return Err(why.clone());
-        }
+        self.models()?;
         match store.rows(request).await {
             Ok(rows) => self.forecast_rows(request, &rows),
             Err(e) => Err(Fallback::MissingInputs(format!("feature store: {e}"))),
@@ -327,8 +437,8 @@ impl LiveForecaster {
         cutoff: Instant,
         market: Option<&AsOf<f64>>,
     ) -> Result<Forecast> {
-        if let Err(why) = &self.models {
-            return Ok(Err(why.clone()));
+        if let Err(why) = self.models() {
+            return Ok(Err(why));
         }
         let request = self.request(game, cutoff);
         let mut rows = match store.rows(&request).await {
