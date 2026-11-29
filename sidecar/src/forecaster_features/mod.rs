@@ -18,6 +18,13 @@ pub const P3_RW: &[&str] = &feature_names(&LOGREG_EXT_FEATURES);
 /// Column names of [`p3_all`]'s row, in order: the lgbm-ext model's columns.
 pub const P3_ALL: &[&str] = &feature_names(&LGBM_EXT_FEATURES);
 
+/// The version of what [`p3_rw`] and [`p3_all`] compute (guarded by
+/// `tests/feature_golden.rs`). Bump it with any
+/// change to the feature code that can change a value: the retrain dump's
+/// feature cache (#71) is keyed by it (and by the column order), so cached
+/// vectors of the old code are then recomputed.
+pub const FEATURE_CODE_VERSION: u32 = 1;
+
 pub async fn compute_rw<S: FeatureStore>(
     store: &S,
     request: &FeatureRequest,

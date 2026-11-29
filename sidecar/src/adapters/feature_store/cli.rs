@@ -5,10 +5,12 @@
 //! collect [--loop SECONDS]   PandaScore finished and upcoming Matches (PANDASCORE_TOKEN) and, with
 //!                            SIDECAR_HLTV_ENABLED=true, HLTV pages through the shared client
 //! counts                     rows per table and the collector state
-//! dump --out FILE [--cutoff RFC3339] [--threads N]
+//! dump --out FILE [--cutoff RFC3339] [--threads N] [--no-cache]
 //!                            the retrain job's training matrix (#71): every stored
 //!                            finished Match before the cutoff (default now) with its
-//!                            p3_all / p3_rw features, label and Event, as JSON
+//!                            p3_all / p3_rw features, label and Event, as JSON. A
+//!                            Match whose inputs did not change since an earlier dump
+//!                            takes its features from fs_feature_cache.
 //! retrain-due --models DIR [--max-age-days 7] [--quiet-hours 24]
 //!                            prints `due: <why>` or `not due: <why>` (#71 schedule)
 //! ```
@@ -25,7 +27,7 @@ use std::{fmt::Write, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{error, info, warn};
 
 pub const USAGE: &str = "usage: kallbet-ai feature-store (backfill --archive DIR | collect [--loop SECONDS] | counts \
-| dump --out FILE [--cutoff RFC3339] [--threads N] | retrain-due --models DIR [--max-age-days N] [--quiet-hours N]) --db FILE";
+| dump --out FILE [--cutoff RFC3339] [--threads N] [--no-cache] | retrain-due --models DIR [--max-age-days N] [--quiet-hours N]) --db FILE";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -40,6 +42,7 @@ pub enum Command {
         out: PathBuf,
         cutoff: Option<crate::Instant>,
         threads: usize,
+        no_cache: bool,
     },
     RetrainDue {
         models: PathBuf,
@@ -60,7 +63,7 @@ pub fn parse(args: &[String]) -> Result<(Command, PathBuf)> {
     let name = it.next().ok_or(USAGE)?;
     let (mut db, mut archive, mut every) = (None, None, None);
     let (mut out, mut cutoff, mut models, mut threads) = (None, None, None, None);
-    let (mut max_age_days, mut quiet_hours) = (7, 24);
+    let (mut max_age_days, mut quiet_hours, mut no_cache) = (7, 24, false);
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
@@ -76,6 +79,7 @@ pub fn parse(args: &[String]) -> Result<(Command, PathBuf)> {
                         .map_err(|e| format!("--loop: {e}"))?,
                 )
             }
+            "--no-cache" => no_cache = true,
             "--out" => out = Some(PathBuf::from(value()?)),
             "--models" => models = Some(PathBuf::from(value()?)),
             "--cutoff" => {
@@ -105,6 +109,7 @@ pub fn parse(args: &[String]) -> Result<(Command, PathBuf)> {
             threads: threads.unwrap_or_else(|| {
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
             }),
+            no_cache,
         },
         "retrain-due" => Command::RetrainDue {
             models: models.ok_or_else(|| format!("retrain-due needs --models\n{USAGE}"))?,
@@ -174,14 +179,22 @@ pub async fn run(args: &[String]) -> Result<String> {
             out,
             cutoff,
             threads,
+            no_cache,
         } => {
             let cutoff = micros(cutoff.unwrap_or_else(|| clock.now()));
             let started = std::time::Instant::now();
-            let dump = training::dump(&store, cutoff, None, threads).await?;
+            let cache = if no_cache {
+                training::Cache::Off
+            } else {
+                training::Cache::Use
+            };
+            let dump = training::dump(&store, cutoff, None, threads, cache).await?;
             write_atomically(&out, &serde_json::to_vec(&dump)?)?;
             Ok(format!(
-                "dump: {} rows as of {} into {} ({:.0} s, {threads} threads)",
+                "dump: {} rows ({} computed, {} cached) as of {} into {} ({:.0} s, {threads} threads)",
                 dump.rows.len(),
+                dump.stats.computed,
+                dump.stats.cached,
                 chrono::DateTime::from_timestamp_micros(cutoff).unwrap_or_default(),
                 out.display(),
                 started.elapsed().as_secs_f64()

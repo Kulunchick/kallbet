@@ -1,0 +1,6 @@
+{
+  "cases": "the 12 archived Matches and 2 hypothetical pairings of features.json.gz with the earliest cutoffs",
+  "digest": "e2795f72e95d979da52417991131ef25f170b85e6a9fa5a72e10cf2e5fdffd4a",
+  "feature_code_version": 1,
+  "regenerate": "KALLBET_REGENERATE_FEATURE_GOLDEN=1 cargo test -p kallbet-ai --test feature_golden"
+}

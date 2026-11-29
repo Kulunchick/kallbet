@@ -3,9 +3,16 @@
 //! published files), its publish refusal, the live forecaster keeping its
 //! model when a new one is corrupt, and the schedule.
 //!
-//! The tests that run the Python job need `uv` on the PATH (the job's pinned
-//! environment, `scripts/retrain/uv.lock`); without it they print why and
-//! pass without running the job.
+//! The two tests that run the Python job are `#[ignore]`d by default: they
+//! need `uv` on the PATH (the job's pinned environment,
+//! `scripts/retrain/uv.lock`; the first run downloads Python 3.12 and the
+//! packages). Run them with
+//!
+//! ```text
+//! cargo test -p kallbet-ai --test retrain -- --ignored
+//! ```
+//!
+//! Without `uv` they print `SKIPPED: uv not found` and run nothing.
 use kallbet_ai::Format;
 use kallbet_ai::adapters::feature_store::{
     SqliteFeatureStore,
@@ -111,7 +118,8 @@ fn uv() -> Option<&'static str> {
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("uv is not on the PATH: the retrain job was not run (see scripts/retrain/)");
+        eprintln!("SKIPPED: uv not found (the retrain job needs it; see scripts/retrain/)");
+        println!("SKIPPED: uv not found");
     }
     ok.then_some("uv")
 }
@@ -147,7 +155,7 @@ fn job(dump: &Path, models: &Path, extra: &[&str]) -> (i32, String) {
 
 async fn dump_file(dir: &Path, store: &SqliteFeatureStore) -> (PathBuf, i64) {
     let cutoff = START + 36 * 7 * DAY;
-    let dump = training::dump(store, cutoff, None, 2).await.unwrap();
+    let dump = training::dump(store, cutoff, None, 2, training::Cache::Use).await.unwrap();
     let path = dir.join("dump.json");
     std::fs::write(&path, serde_json::to_vec(&dump).unwrap()).unwrap();
     (path, cutoff)
@@ -157,7 +165,7 @@ async fn dump_file(dir: &Path, store: &SqliteFeatureStore) -> (PathBuf, i64) {
 async fn the_dump_carries_event_blocks_and_the_qualifier() {
     let dir = tempfile::tempdir().unwrap();
     let store = synthetic_store(dir.path()).await;
-    let dump = training::dump(&store, START + 3 * 7 * DAY, None, 2)
+    let dump = training::dump(&store, START + 3 * 7 * DAY, None, 2, training::Cache::Use)
         .await
         .unwrap();
     // Three weekly Events of 14 Matches each finished before the cutoff.
@@ -167,7 +175,7 @@ async fn the_dump_carries_event_blocks_and_the_qualifier() {
     assert_eq!((event(2).block, event(2).in_scope), ("b", false));
     assert_eq!(event(0).event_begins, START);
     assert_eq!(event(0).event_ended, START + 13 * 6 * HOUR + 3 * HOUR);
-    let all = training::dump(&store, START + 36 * 7 * DAY, None, 2)
+    let all = training::dump(&store, START + 36 * 7 * DAY, None, 2, training::Cache::Off)
         .await
         .unwrap();
     let q = all.rows.iter().find(|r| r.event_id == 105).unwrap();
@@ -180,6 +188,7 @@ async fn the_dump_carries_event_blocks_and_the_qualifier() {
 /// LightGBM (and scikit-learn) predict for the same rows, to 1e-6; the
 /// live forecaster picks it up from the models directory.
 #[tokio::test]
+#[ignore = "runs the Python job: needs uv; cargo test -p kallbet-ai --test retrain -- --ignored"]
 async fn the_job_publishes_models_the_rust_inference_reproduces() {
     if uv().is_none() {
         return;
@@ -255,6 +264,7 @@ async fn the_job_publishes_models_the_rust_inference_reproduces() {
 /// A model whose validation log-loss is worse than the previous model's by
 /// more than the margin is refused: exit status 3, nothing published.
 #[tokio::test]
+#[ignore = "runs the Python job: needs uv; cargo test -p kallbet-ai --test retrain -- --ignored"]
 async fn a_model_worse_than_the_previous_one_is_not_published() {
     if uv().is_none() {
         return;

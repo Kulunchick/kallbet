@@ -21,9 +21,10 @@ use super::store::{StoreError, StoredMatch};
 use crate::adapters::lab::is_qualifier;
 use crate::forecaster::features::{Feature, LGBM_EXT_FEATURES, LOGREG_EXT_FEATURES};
 use crate::forecaster_features::store::{FeatureRequest, FeatureRows, Timestamp};
-use crate::forecaster_features::{P3_ALL, P3_RW, p3_all};
+use crate::forecaster_features::{FEATURE_CODE_VERSION, P3_ALL, P3_RW, p3_all};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The dump format the Python job reads.
 pub const DUMP_FORMAT: &str = "kallbet-training/1";
@@ -44,6 +45,25 @@ pub struct Dump {
     pub columns: Columns,
     pub antisymmetric: BTreeMap<&'static str, Vec<bool>>,
     pub rows: Vec<TrainingRow>,
+    /// How the rows' features were obtained (not written to the file).
+    #[serde(skip)]
+    pub stats: DumpStats,
+}
+
+/// Feature rows computed now and taken from the cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DumpStats {
+    pub computed: usize,
+    pub cached: usize,
+}
+
+/// Whether [`dump`] uses the feature cache (`fs_feature_cache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    /// Reuse rows whose inputs are unchanged; store the new ones.
+    Use,
+    /// Compute every row; read and write nothing.
+    Off,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +123,7 @@ pub async fn dump(
     cutoff: Timestamp,
     only: Option<&HashSet<i64>>,
     threads: usize,
+    cache: Cache,
 ) -> Result<Dump, StoreError> {
     let matches: Vec<StoredMatch> = store
         .finished_matches()
@@ -142,7 +163,8 @@ pub async fn dump(
         })
         .collect();
     let (shared, own) = store.batch_rows(&requests).await?;
-    let features = compute(&shared, &requests, own, threads.max(1));
+    let (features, stats) =
+        cached_compute(store, &shared, &requests, own, threads, cache).await?;
     let rw: Vec<usize> = P3_RW
         .iter()
         .map(|name| P3_ALL.iter().position(|c| c == name).expect("p3_rw ⊂ p3_all"))
@@ -187,7 +209,185 @@ pub async fn dump(
             ("p3_rw", flags(&LOGREG_EXT_FEATURES)),
         ]),
         rows,
+        stats,
     })
+}
+
+/// The cache key of the feature code: its version and p3_all's columns.
+pub fn feature_key() -> String {
+    let mut h = Sha256::new();
+    h.update(format!("p3_all/{FEATURE_CODE_VERSION}\n").as_bytes());
+    for f in LGBM_EXT_FEATURES {
+        h.update(format!("{} {}\n", f.name, f.antisymmetric).as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+/// Running hashes of the shared history in visibility order, so the digest
+/// of "every history row visible before `cutoff`" is one binary search.
+struct Prefix {
+    times: Vec<Timestamp>,
+    chain: Vec<[u8; 32]>,
+}
+
+impl Prefix {
+    fn new(shared: &FeatureRows) -> Result<Self, StoreError> {
+        let mut items: Vec<(Timestamp, u8, Vec<u8>)> = vec![];
+        for r in &shared.results {
+            items.push((r.finished_at, 0, serde_json::to_vec(r)?));
+        }
+        for r in &shared.hltv {
+            items.push((r.finished_at, 1, serde_json::to_vec(r)?));
+        }
+        for w in &shared.ranking_weeks {
+            items.push((w.observed_at, 2, serde_json::to_vec(w)?));
+        }
+        for b in &shared.rank_badges {
+            items.push((b.observed_at, 3, serde_json::to_vec(b)?));
+        }
+        items.sort_unstable();
+        let mut chain = Vec::with_capacity(items.len());
+        let mut last = [0u8; 32];
+        for (_, kind, bytes) in &items {
+            let mut h = Sha256::new();
+            h.update(last);
+            h.update([*kind]);
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+            last = h.finalize().into();
+            chain.push(last);
+        }
+        Ok(Self {
+            times: items.iter().map(|(t, ..)| *t).collect(),
+            chain,
+        })
+    }
+
+    /// The hash of every history row visible strictly before `cutoff`.
+    fn before(&self, cutoff: Timestamp) -> [u8; 32] {
+        match self.times.partition_point(|&t| t < cutoff) {
+            0 => [0; 32],
+            n => self.chain[n - 1],
+        }
+    }
+}
+
+/// Everything a Match's feature row is computed from: the feature code, the
+/// request, the visible history and the request's own rows.
+fn request_digest(
+    key: &str,
+    prefix: &Prefix,
+    request: &FeatureRequest,
+    own: &FeatureRows,
+) -> Result<String, StoreError> {
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    h.update(serde_json::to_vec(request)?);
+    h.update(prefix.before(request.cutoff));
+    h.update(serde_json::to_vec(own)?);
+    Ok(hex::encode(h.finalize()))
+}
+
+/// The exact bits (NaN included): JSON text would not round-trip every f64.
+fn to_blob(values: &[f64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn from_blob(bytes: &[u8]) -> Option<Vec<f64>> {
+    (bytes.len() == 8 * P3_ALL.len()).then(|| {
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    })
+}
+
+/// p3_all of every request: from the cache where the digest of its inputs
+/// matches the stored one, computed (and stored) otherwise.
+async fn cached_compute(
+    store: &SqliteFeatureStore,
+    shared: &FeatureRows,
+    requests: &[FeatureRequest],
+    own: Vec<FeatureRows>,
+    threads: usize,
+    cache: Cache,
+) -> Result<(Vec<Vec<f64>>, DumpStats), StoreError> {
+    if cache == Cache::Off {
+        let computed = requests.len();
+        let features = compute(shared, requests, own, threads.max(1));
+        return Ok((features, DumpStats { computed, cached: 0 }));
+    }
+    let key = feature_key();
+    let prefix = Prefix::new(shared)?;
+    let digests = requests
+        .iter()
+        .zip(&own)
+        .map(|(r, o)| request_digest(&key, &prefix, r, o))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stored: HashMap<i64, (String, Vec<u8>)> = HashMap::new();
+    for (id, digest, blob) in sqlx::query_as::<_, (i64, String, Vec<u8>)>(
+        "SELECT match_id, digest, features FROM fs_feature_cache WHERE feature_key = ?",
+    )
+    .bind(&key)
+    .fetch_all(store.pool())
+    .await?
+    {
+        stored.insert(id, (digest, blob));
+    }
+    let mut out: Vec<Option<Vec<f64>>> = vec![None; requests.len()];
+    let (mut misses, mut todo, mut todo_own) = (vec![], vec![], vec![]);
+    for (i, (request, mine)) in requests.iter().zip(own).enumerate() {
+        let hit = request
+            .match_id
+            .and_then(|id| stored.get(&id))
+            .filter(|(digest, _)| *digest == digests[i])
+            .and_then(|(_, blob)| from_blob(blob));
+        match hit {
+            Some(values) => out[i] = Some(values),
+            None => {
+                misses.push(i);
+                todo.push(request.clone());
+                todo_own.push(mine);
+            }
+        }
+    }
+    let computed = compute(shared, &todo, todo_own, threads.max(1));
+    let now = crate::Clock::now(&crate::adapters::baseline::SystemClock).timestamp_micros();
+    let mut tx = store.pool().begin().await?;
+    for (&i, values) in misses.iter().zip(&computed) {
+        let Some(id) = requests[i].match_id else {
+            continue;
+        };
+        sqlx::query(
+            "INSERT INTO fs_feature_cache(match_id, feature_key, digest, features, computed_at)
+             VALUES(?, ?, ?, ?, ?)
+             ON CONFLICT(match_id, feature_key) DO UPDATE SET digest = excluded.digest,
+               features = excluded.features, computed_at = excluded.computed_at",
+        )
+        .bind(id)
+        .bind(&key)
+        .bind(&digests[i])
+        .bind(to_blob(values))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    let stats = DumpStats {
+        computed: misses.len(),
+        cached: requests.len() - misses.len(),
+    };
+    for (i, values) in misses.into_iter().zip(computed) {
+        out[i] = Some(values);
+    }
+    Ok((
+        out.into_iter()
+            .map(|v| v.expect("every row filled"))
+            .collect(),
+        stats,
+    ))
 }
 
 /// Whether the retrain job should run now, and why.

@@ -343,7 +343,9 @@ async fn the_training_dump_gives_the_fixture_features() {
     store.upsert_matches(&rows, 2).await.unwrap();
     let ids: HashSet<i64> = rows.iter().map(|m| m.match_id).collect();
     let last = rows.iter().filter_map(|m| m.finished_at).max().unwrap();
-    let dump = training::dump(&store, last + 1, Some(&ids), 2).await.unwrap();
+    let dump = training::dump(&store, last + 1, Some(&ids), 2, training::Cache::Off)
+        .await
+        .unwrap();
     assert_eq!(dump.format, training::DUMP_FORMAT);
     assert_eq!(dump.columns.p3_all, P3_ALL);
     assert_eq!(dump.columns.p3_rw, P3_RW);
@@ -368,8 +370,48 @@ async fn the_training_dump_gives_the_fixture_features() {
         assert!(!row.qualifier);
     }
     // A Match finished at or after the dump's cutoff is no training row.
-    let dump = training::dump(&store, last, Some(&ids), 1).await.unwrap();
-    assert_eq!(dump.rows.len(), picked.len() - 1);
+    let fewer = training::dump(&store, last, Some(&ids), 1, training::Cache::Off)
+        .await
+        .unwrap();
+    assert_eq!(fewer.rows.len(), picked.len() - 1);
+
+    // The feature cache: the first cached dump computes every row, the next
+    // one computes none, and both equal the uncached rows bit for bit.
+    type Bits = Vec<(i64, Vec<Option<u64>>, Vec<Option<u64>>)>;
+    let bits = |d: &training::Dump| -> Bits {
+        let b = |v: &[Option<f64>]| v.iter().map(|x| x.map(f64::to_bits)).collect();
+        d.rows
+            .iter()
+            .map(|r| (r.match_id, b(&r.p3_all), b(&r.p3_rw)))
+            .collect()
+    };
+    let cached = |threads| training::dump(&store, last + 1, Some(&ids), threads, training::Cache::Use);
+    let first = cached(2).await.unwrap();
+    assert_eq!(first.stats, training::DumpStats { computed: picked.len(), cached: 0 });
+    assert_eq!(bits(&first), bits(&dump));
+    let second = cached(1).await.unwrap();
+    assert_eq!(second.stats, training::DumpStats { computed: 0, cached: picked.len() });
+    assert_eq!(bits(&second), bits(&dump));
+
+    // A late result the latest picked Match can see (finished just before its
+    // cutoff, after every other picked Match's): only that row is recomputed,
+    // and the rows still equal an uncached dump.
+    let latest = rows.iter().max_by_key(|m| m.cutoff).unwrap();
+    assert!(rows.iter().all(|m| m.match_id == latest.match_id || m.cutoff < latest.cutoff - HOUR));
+    let late = result(
+        99_999_999,
+        [&latest.teams[0].key, &latest.teams[1].key],
+        latest.cutoff - 3 * HOUR,
+        latest.cutoff - HOUR / 2,
+    );
+    store.upsert_matches(&[late], 3).await.unwrap();
+    let third = cached(2).await.unwrap();
+    assert_eq!(third.stats, training::DumpStats { computed: 1, cached: picked.len() - 1 });
+    let uncached = training::dump(&store, last + 1, Some(&ids), 2, training::Cache::Off)
+        .await
+        .unwrap();
+    assert_eq!(bits(&third), bits(&uncached));
+    assert_ne!(bits(&uncached), bits(&dump), "the late result changes a feature");
 }
 
 // ------------------------------------------------------------------ AsOf at the SQLite seam
