@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Format;
+
 /// UTC microseconds, matching the reference feature timeline.
 pub type Timestamp = i64;
 
@@ -12,7 +14,7 @@ pub struct FeatureRequest {
     pub match_id: Option<i64>,
     pub cutoff: Timestamp,
     pub teams: [String; 2],
-    pub format: String,
+    pub format: Format,
     pub tier: Option<String>,
 }
 
@@ -86,7 +88,9 @@ pub struct FeatureRows {
     pub ranking_weeks: Vec<Observation<Vec<RankingEntry>>>,
     /// Dated rank badges by team key, independent of weekly world ranking pages.
     pub rank_badges: Vec<Observation<(String, u32)>>,
+    /// Series probabilities from the market adapter's selected source, for team A.
     pub market: Vec<Observation<f64>>,
+    /// Series estimates for the request's team order and format.
     pub vrs: Vec<Observation<VrsEstimate>>,
     pub pages: Vec<Observation<PageFacts>>,
 }
