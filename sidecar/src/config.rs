@@ -8,7 +8,6 @@ pub enum Policy {
     MarketOnly,
     HybridAnchored,
     Promoted { name: String, report: PathBuf },
-    Forecaster { model: PathBuf },
 }
 #[derive(Clone, Deserialize)]
 pub struct BotProfile {

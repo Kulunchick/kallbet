@@ -1,6 +1,5 @@
 use crate::{
     adapters::{baseline::*, http::HttpPlatform},
-    promotion::Promotion,
     *,
 };
 use std::sync::Arc;
@@ -11,12 +10,12 @@ impl Sidecar {
     pub async fn from_config(config: Config, secret: String, clock: Arc<dyn Clock>) -> Result<Self> {
         let mut promotions = std::collections::HashMap::new();
         for bot in &config.bots {
-            let promotion = match &bot.policy {
-                Policy::Promoted { name, report } => Promotion::load(name, report)?,
-                Policy::Forecaster { model } => Promotion::load_forecaster(model)?,
-                _ => continue,
-            };
-            promotions.insert(bot.bot_key.clone(), promotion);
+            if let Policy::Promoted { name, report } = &bot.policy {
+                promotions.insert(
+                    bot.bot_key.clone(),
+                    crate::promotion::Promotion::load(name, report)?,
+                );
+            }
         }
         let audit = Audit::open(&config.audit_file).await?;
         let signal = Arc::new(
@@ -53,10 +52,7 @@ pub(crate) struct ConfiguredPolicy;
 impl DecisionPolicy for ConfiguredPolicy {
     fn wants_adjustment(&self, bot: &BotProfile) -> bool {
         match bot.policy {
-            Policy::VrsOnly
-            | Policy::MarketOnly
-            | Policy::Promoted { .. }
-            | Policy::Forecaster { .. } => false,
+            Policy::VrsOnly | Policy::MarketOnly | Policy::Promoted { .. } => false,
             Policy::HybridAnchored => adapters::debate::HybridAnchored.wants_adjustment(bot),
         }
     }
@@ -68,9 +64,7 @@ impl DecisionPolicy for ConfiguredPolicy {
         adjustment: Option<LlmAdjustment>,
     ) -> Result<Option<Prediction>> {
         match bot.policy {
-            Policy::Promoted { .. } | Policy::Forecaster { .. } => {
-                Err("missing configured promotion".into())
-            }
+            Policy::Promoted { .. } => Err("missing configured promotion".into()),
             Policy::VrsOnly => VrsOnly.decide(bot, d, tier, adjustment),
             Policy::MarketOnly => adapters::odds::MarketOnly.decide(bot, d, tier, adjustment),
             Policy::HybridAnchored => {

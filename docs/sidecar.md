@@ -11,70 +11,77 @@ Two ways to run it, with the same binary and the same configuration file format:
 
 Plain `docker compose up -d` does not start the sidecar: the existing `kallbet` + `chrome` stack is unchanged.
 
-## Live forecaster, phase 1 (#65)
+## Forecaster models (#65)
 
-An opt-in bot policy loads a research export on startup.
+`kallbet_ai::forecaster` loads the research forecasters `lgbm-ext` (LightGBM on
+`p3_all`) and `logreg-ext` (logreg on `p3_rw`) and evaluates them in Rust, with
+no LightGBM or Python runtime. Nothing uses it live yet: the `forecaster`
+promotion option, the Rationale and the anchor fallback are #72, and the live
+features are #70. The default profile is unchanged.
 
-```json
-{"policy": {"Forecaster": {"model": "models/lgbm-ext.json"}}}
-```
+A model is a metadata JSON with:
 
-Use `logreg-ext.json` for logistic regression. Keep `lgbm-ext.txt` beside
-`lgbm-ext.json`. Startup validates the bundle, and the audit identifies the
-model by name and metadata digest. The LightGBM metadata also records the
-text model digest. Default profiles still use their existing policies.
+- `version` (1), `name`, and `cutoff`: only Matches whose result was known
+  strictly before it trained the model;
+- `features` and `antisymmetric`: the column order and which columns negate
+  when the teams swap. `Forecaster::load` refuses a model whose order or flags
+  differ from `forecaster/features.rs`, the order the live features emit;
+- `training_rows` and `data_sha256`: SHA-256 over the feature names, Match
+  ids, features (little-endian f64) and labels of the training rows;
+- logreg: `intercept`, `coefficients`, `means`, `scales`; LightGBM: `booster`
+  (a file name in the same directory) and `booster_sha256`, checked at load;
+- `params` and `source` (research revision, archive, library versions) for
+  the record.
 
-The live policy currently submits the anchor's prediction and names the
-missing sources in the rationale and audit. The market and Valve feeds can
-provide the anchor inputs, and PandaScore supplies format and tier. Both
-models still need cross-Event results history (series Elo, form, head-to-head,
-and rest), HLTV match records (at least played maps for map Elo and map pool),
-and weekly HLTV rankings. `lgbm-ext` also uses match-page context such as
-rank badges, rosters, player stats, vetoes, and side scores. The existing
-`Promoted` policy still checks Signal Lab verdicts. Apply that gate to
-forecaster-backed decisions when the feature inputs are available.
+`predict(row)` takes a row in `features()` order and returns both orientations
+and the symmetric `(f(x) + 1 - f(swap x)) / 2`, clipped to `[1e-6, 1 - 1e-6]`.
+For LightGBM, NaN is a missing value: each split routes it by its missing type
+(`None`: read as 0, `Zero`, `NaN`), and any |x| <= 1e-35 reads as 0, as
+LightGBM's dense-row reader does. Routing follows `Tree::NumericalDecision`
+and `Tree::CategoricalDecision` of the
+[LightGBM tree](https://github.com/microsoft/LightGBM/blob/v4.6.0/include/LightGBM/tree.h);
+the exported models have no categorical splits, so only unit tests cover those.
+Logreg needs the research features' fills and refuses non-finite values.
 
-Export from a separate checkout of `Kulunchick/ml-forecaster` with its Python
-environment active. The archive is read-only and defaults to
-`D:/Projects/KallBet/target/research-archive-ext`.
+Export from a checkout of `Kulunchick/ml-forecaster` with its Python
+environment (LightGBM 4.7.0, scikit-learn 1.9.1). The archive is read-only;
+keep `KBML_CACHE` and `--out` outside it.
 
 ```sh
 python sidecar/scripts/export_forecaster.py --research /path/to/checkout/research/ml --cutoff 2026-11-01T00:00:00Z --out sidecar/tests/fixtures/forecaster
 cargo test -p kallbet-ai --test forecaster -- --nocapture
 ```
 
-The committed bundle uses research revision `e69bfae`, LightGBM 4.7.0 and
-scikit-learn 1.9.1. It fits on 10,804 Matches with results known strictly
-before the cutoff and uses 200 in-scope rows sampled across that history for
-numerical parity. The test compares each orientation and the clipped
-symmetric probability within `1e-6`. These rows check inference, so
-training-set overlap is intentional. Rust reads binary constant-leaf trees
-without a LightGBM runtime. Its split routing follows the upstream
-[LightGBM tree implementation](https://github.com/microsoft/LightGBM/blob/v4.6.0/include/LightGBM/tree.h).
+The committed fixture (`sidecar/tests/fixtures/forecaster`) is that export.
+`parity.json` holds 200 in-scope Matches sampled across the training history
+for both models, plus 40 LightGBM rows with cells set to NaN, 0, ±1e-40 and
+1e-36, each with Python's forward, reverse and symmetric probabilities. The
+test asserts all three within `1e-6` on every row. The rows check inference,
+so overlap with the training set is intended.
 
-### Proposed SQLite feature store
+### Live inputs still missing
 
-- Keep a dedicated local SQLite file beside the audit database. Let the
-  PandaScore archive collector write results, the HLTV research collector
-  write pre-Match snapshots and post-Match records, and the ML data branch's
-  weekly ranking collector write dated editions. Persist source event IDs,
-  payload digests and ingestion cursors. Feed collector output into the store
-  in transactions with idempotent inserts so interrupted batches can resume.
-- Keep versioned tables for `match_results`, `hltv_pre_match`,
-  `hltv_match_records`, `weekly_rankings` and source-to-canonical team and
-  Match IDs. Preserve corrections as new observations with their own
-  `available_at` and source revision. Index by canonical team or Match plus
-  availability time. Train on the same canonical IDs as inference.
-- Read all providers in one snapshot and select only observations strictly
-  older than the decision cutoff. A result also needs a known finish before
-  that cutoff. Ranking editions need a trustworthy publication time and
-  Match-page features need a pre-Match snapshot. Backfilled data with no
-  reliable availability time must carry its actual first observation time.
-- Port the research feature groups behind a read-only sidecar adapter. Emit
-  the metadata's column order, fills and availability flags, and attach the
-  latest source timestamp to each row. Missing source coverage keeps the
-  anchor fallback. Before activation, verify full feature parity on replay
-  cutoffs, then use the Signal Lab protocol to evaluate promotion.
+The market and Valve feeds provide the anchor inputs, and PandaScore supplies
+format and tier. Both models also need cross-Event results history (series Elo,
+form, head-to-head, rest), HLTV match records (at least played maps, for map
+Elo and map pool) and weekly HLTV rankings. `lgbm-ext` also reads match-page
+context: rank badges, rosters, player stats, vetoes and side scores. Until #70
+computes these as of the Match cutoff, the live bot keeps the anchor.
+
+### Feature store design
+
+- A collector-fed SQLite store in the sidecar database (#69): finished Matches
+  of all tiers from PandaScore, HLTV match records and pre-Match pages, and
+  dated HLTV ranking editions. Every row keeps its source ids, a payload digest,
+  `fetched_at` and `finished_at`; collectors upsert idempotently in
+  transactions and keep cursors, so an interrupted batch resumes.
+- Corrections are new observations with their own availability time, never
+  edits. Backfilled rows without a trustworthy availability time carry their
+  first observation time.
+- Feature computation reads one snapshot and only rows finished strictly
+  before the Match cutoff (AsOf), emits the columns in `forecaster/features.rs`
+  order, and the retrain job (#71) trains on the same canonical ids, so a
+  model's `data_sha256` names exactly the rows it saw.
 
 ## 1. Secret and Invite Links (both ways)
 

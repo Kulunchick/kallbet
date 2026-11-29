@@ -24,7 +24,12 @@ fn parse<T: FromStr>(token: &str, key: &str) -> Result<T> {
 }
 
 fn array<T: FromStr>(fields: &Fields<'_>, key: &str, len: usize) -> Result<Vec<T>> {
-    let items = value(fields, key)?
+    // A one-leaf tree writes its split arrays empty (or older writers omit them).
+    let text = match fields.get(key) {
+        None if len == 0 => return Ok(Vec::new()),
+        _ => value(fields, key)?,
+    };
+    let items = text
         .split_whitespace()
         .map(|token| parse(token, key))
         .collect::<Result<Vec<_>>>()?;
@@ -34,6 +39,9 @@ fn array<T: FromStr>(fields: &Fields<'_>, key: &str, len: usize) -> Result<Vec<T
     Ok(items)
 }
 
+/// A LightGBM text model (`save_model`) of a binary objective with constant
+/// leaves. Split routing follows `Tree::NumericalDecision` and
+/// `Tree::CategoricalDecision` in LightGBM's `include/LightGBM/tree.h` (v4).
 pub(super) struct Booster {
     trees: Vec<Tree>,
     sigmoid: f64,
@@ -93,7 +101,13 @@ impl Booster {
     }
 
     pub(super) fn predict(&self, row: &[f64]) -> f64 {
-        let mut score: f64 = self.trees.iter().map(|tree| tree.predict(row)).sum();
+        // LightGBM's dense-row reader keeps only values with |x| > kZeroThreshold
+        // (or NaN) and reads every other feature as 0.0.
+        let row: Vec<f64> = row
+            .iter()
+            .map(|&x| if x.abs() <= ZERO_THRESHOLD { 0.0 } else { x })
+            .collect();
+        let mut score: f64 = self.trees.iter().map(|tree| tree.predict(&row)).sum();
         if self.average {
             score /= self.trees.len() as f64;
         }
@@ -309,5 +323,41 @@ mod tests {
         for x in [f64::NAN, -1.0, 1.0, 32.0, 65.0] {
             assert_eq!(tree.predict(&[x]), -1.0);
         }
+    }
+
+    #[test]
+    fn a_one_leaf_tree_is_its_leaf_with_or_without_empty_split_arrays() {
+        for text in [
+            "num_leaves=1
+num_cat=0
+leaf_value=0.25
+",
+            "num_leaves=1
+num_cat=0
+split_feature=
+threshold=
+decision_type=
+             left_child=
+right_child=
+leaf_value=0.25
+",
+        ] {
+            let tree = Tree::parse(&fields(text), 1).unwrap();
+            assert_eq!(tree.predict(&[f64::NAN]), 0.25);
+        }
+    }
+
+    #[test]
+    fn values_lightgbm_reads_as_zero_take_the_zero_branch() {
+        // `x <= 0` with no missing type: 1e-40 is read as 0 (left), 1e-30 is not (right).
+        let booster = Booster {
+            trees: vec![stump(0, 0.0, "")],
+            sigmoid: 1.0,
+            average: false,
+        };
+        let left = super::super::sigmoid(1.0);
+        assert_eq!(booster.predict(&[1e-40]), left);
+        assert_eq!(booster.predict(&[-1e-36]), left);
+        assert_eq!(booster.predict(&[1e-30]), super::super::sigmoid(-1.0));
     }
 }

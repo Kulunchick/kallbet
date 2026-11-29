@@ -98,35 +98,6 @@ async fn live_view(lab: &Lab, id: i64) -> MatchView {
 }
 
 #[tokio::test]
-async fn exported_forecaster_falls_back_with_the_missing_live_sources() {
-    let lab = Lab::new(archive()).unwrap();
-    let match_id = lab.archive.stages[0].matches[0].game.id;
-    let view = live_view(&lab, match_id).await;
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forecaster");
-    for name in [forecaster::LGBM, forecaster::LOGREG] {
-        let model = dir.join(format!("{name}.json"));
-        let policy: Policy =
-            serde_json::from_value(json!({"Forecaster": {"model": model}})).unwrap();
-        let Policy::Forecaster { model } = policy else {
-            panic!("expected Forecaster policy");
-        };
-        let promotion = Promotion::load_forecaster(&model).unwrap();
-        assert!(promotion.identity.starts_with(&format!("{name}/")));
-        let live = promotion.live(&view).unwrap();
-        assert!(!live.available);
-        assert_eq!(live.probability, view.anchor().unwrap());
-        let reason = live.reason.as_deref().unwrap();
-        for source in [
-            "results history",
-            "HLTV match records",
-            "weekly HLTV rankings",
-        ] {
-            assert!(reason.contains(source), "{reason}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn the_live_value_equals_the_value_the_lab_computed_for_the_same_match_and_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let (outcome, report) = promoted_report(dir.path()).await;

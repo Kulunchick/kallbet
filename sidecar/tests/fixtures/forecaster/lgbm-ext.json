@@ -180,5 +180,20 @@
     true,
     true
   ],
-  "booster_sha256": "4c832f6facd3c615e15eaa6f3985068131c2a89cc994d69e45cc553d752fdb07"
+  "training_rows": 10804,
+  "data_sha256": "f80f7abc7d04b625d606fe344fde3ddffb1292f99fc9656e8813751a3a96f6a1",
+  "params": {
+    "num_leaves": 8,
+    "n_estimators": 150,
+    "learning_rate": 0.03,
+    "min_child_samples": 40
+  },
+  "source": {
+    "research_revision": "f9efe27",
+    "archive": "research-archive-ext",
+    "lightgbm": "4.7.0",
+    "scikit_learn": "1.9.1"
+  },
+  "booster": "lgbm-ext.txt",
+  "booster_sha256": "f0635ba0d765d644ed8f3788dda1d15298da9282983100eee743802b3c44f81c"
 }
