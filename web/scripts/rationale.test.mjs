@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  externalLink, factorLabelKey, initialOf, rationalePicks, summaryFor, winPercent, winSplit,
+  externalLink, factorLabelKey, initialOf, mvpFormRating, rationalePicks, summaryFor, winPercent, winSplit,
 } from "../src/pages/matches/rationale.ts";
 
 const all = { en: "In English.", ru: "По-русски.", uk: "Українською." };
@@ -85,4 +85,16 @@ test("a nickname's initial is its first whole character, upper-cased", () => {
   assert.equal(initialOf("Ярослав"), "Я");
   assert.equal(initialOf("😀fan"), "😀");
   assert.equal(initialOf(""), "");
+});
+
+test("mvpFormRating formats valid ratings to two decimals and drops invalid ones", () => {
+  assert.equal(mvpFormRating(1.256), "1.26");
+  assert.equal(mvpFormRating(1.2), "1.20");
+  assert.equal(mvpFormRating(0), "0.00");
+  assert.equal(mvpFormRating(5), "5.00");
+  assert.equal(mvpFormRating(null), null);
+  assert.equal(mvpFormRating(undefined), null);
+  assert.equal(mvpFormRating(-0.01), null);
+  assert.equal(mvpFormRating(5.01), null);
+  assert.equal(mvpFormRating(Number.NaN), null);
 });

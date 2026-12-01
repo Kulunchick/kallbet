@@ -457,6 +457,7 @@ impl Backtest {
                             match_id: m.game.id,
                             prediction: Prediction {
                                 score: None,
+                                mvp_player_id: None,
                                 team_id: team,
                                 rationale: json!({"p_win": p_win, "override_market": false}),
                             },

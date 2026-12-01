@@ -314,6 +314,7 @@ impl DecisionPolicy for HybridAnchored {
             });
         Ok(Some(Prediction {
             score: None,
+            mvp_player_id: None,
             team_id: team.id,
             rationale: json!({
                 "p_win": p_win,

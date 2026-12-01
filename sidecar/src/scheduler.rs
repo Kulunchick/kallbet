@@ -43,6 +43,8 @@ pub struct Sidecar {
     /// The forecaster's feature store: `SqliteFeatureStore` (#69) when a bot
     /// runs the `Forecaster` policy (`Config::feature_store`), else none.
     pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
+    /// SQLite pool holding `fs_hltv_records` for the MVP form book (#86).
+    pub(crate) mvp_pool: Option<sqlx::SqlitePool>,
     pub audit: Audit,
     pub ports: Ports,
     /// Monitoring of the forecaster and the collectors (ticket #75); `None`
@@ -69,6 +71,7 @@ struct At {
 impl Sidecar {
     /// A live sidecar (`OnFailure::Isolate`).
     pub fn new(bots: Vec<BotProfile>, audit: Audit, ports: Ports) -> Self {
+        let mvp_pool = Some(audit.db.clone());
         Self {
             bots,
             promotions: Default::default(),
@@ -76,6 +79,7 @@ impl Sidecar {
             forecasters: Default::default(),
             pickem_forecasts: Default::default(),
             feature_store: Arc::new(crate::forecaster::live::NoFeatureStore),
+            mvp_pool,
             audit,
             ports,
             monitor: None,
@@ -277,31 +281,44 @@ impl Sidecar {
             if let Err(e) = self.score_forecasts(bot, token, league, now).await {
                 self.failed(bot, now, "score", at, e).await?;
             }
-            let matches = match platform.matches(token, league).await {
-                Ok(matches) => matches,
+            let cards = match platform.match_cards(token, league).await {
+                Ok(cards) => cards,
                 Err(e) => {
                     self.failed(bot, now, "matches", at, e).await?;
                     continue;
                 }
             };
-            for (game, has_pick) in matches.iter().cloned() {
-                let until = game.scheduled_start.map(|start| start - now);
+            let listed: Vec<(Match, bool)> = cards
+                .iter()
+                .map(|c| (c.game.clone(), c.has_pick))
+                .collect();
+            for card in cards {
+                let until = card.game.scheduled_start.map(|start| start - now);
                 if until.is_some_and(|d| d <= HARD_LOCK_LEAD) {
                     continue;
                 }
                 let tier = if until.is_some_and(|d| d <= PRE_LOCK_LEAD) {
                     Tier::PreLock
-                } else if !has_pick {
+                } else if !card.has_pick || card.mvp_left_lineup {
                     Tier::Draft
                 } else {
                     continue;
                 };
                 let at = At {
-                    match_id: Some(game.id),
+                    match_id: Some(card.game.id),
                     ..at
                 };
                 match self
-                    .predict(bot, token, league, game, tier, now, &matches)
+                    .predict(
+                        bot,
+                        token,
+                        league,
+                        card.game,
+                        card.lineups,
+                        tier,
+                        now,
+                        &listed,
+                    )
                     .await
                 {
                     Ok(n) => submitted += n,
@@ -329,6 +346,15 @@ impl Sidecar {
             .transpose()
             .map_err(|_| LlmError::InvalidOutput)
     }
+    /// The MVP form book at `cutoff`, when a feature store database is available.
+    async fn form_book(&self, cutoff: Instant) -> Result<Option<adapters::picks::mvp::FormBook>> {
+        let Some(pool) = &self.mvp_pool else {
+            return Ok(None);
+        };
+        Ok(Some(
+            adapters::picks::mvp::FormBook::load(pool, cutoff.timestamp_micros()).await?,
+        ))
+    }
     #[allow(clippy::too_many_arguments)]
     async fn predict(
         &self,
@@ -336,6 +362,7 @@ impl Sidecar {
         token: &str,
         league: i64,
         game: Match,
+        lineups: Option<MatchLineups>,
         tier: Tier,
         now: Instant,
         listed: &[(Match, bool)],
@@ -357,6 +384,9 @@ impl Sidecar {
             .iter()
             .map(|c| c.at(now).cloned())
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(lineups) = &lineups {
+            facts.push(serde_json::json!({"lineups": lineups}));
+        }
         facts.sort_by_cached_key(serde_json::Value::to_string);
         // A promoted Signal Lab criterion (ticket #47), computed from the same
         // ports the lab replays, or the calibrated forecaster (#72): recorded
@@ -499,6 +529,7 @@ impl Sidecar {
                         token,
                         league,
                         dossier: &dossier,
+                        lineups: lineups.as_ref(),
                         tier,
                         now,
                         run_id,
@@ -507,7 +538,17 @@ impl Sidecar {
                 }
             },
         };
-        complete_prediction(&dossier.game, &mut prediction);
+        let form_book = if lineups.is_some() {
+            self.form_book(now).await?
+        } else {
+            None
+        };
+        complete_prediction(
+            &dossier.game,
+            lineups.as_ref(),
+            form_book.as_ref(),
+            &mut prediction,
+        );
         self.ports
             .platform
             .submit(token, league, id, &prediction)
@@ -524,6 +565,7 @@ impl Sidecar {
             token,
             league,
             dossier,
+            lineups,
             tier,
             now,
             run_id,
@@ -542,7 +584,12 @@ impl Sidecar {
         let Some(mut pick) = decided else {
             return Ok(0);
         };
-        complete_prediction(&dossier.game, &mut pick);
+        let form_book = if lineups.is_some() {
+            self.form_book(now).await?
+        } else {
+            None
+        };
+        complete_prediction(&dossier.game, lineups, form_book.as_ref(), &mut pick);
         self.ports
             .platform
             .submit(token, league, dossier.game.id, &pick)
@@ -554,28 +601,48 @@ impl Sidecar {
     }
 }
 /// Add deterministic optional Prediction parts after the winner decision.
-fn complete_prediction(game: &Match, pick: &mut Prediction) {
-    let Some(p) = pick.rationale.get("p_win").and_then(|p| p.as_f64()) else {
-        return;
-    };
-    let p_a = if pick.team_id == game.team_a.id {
-        p
-    } else {
-        1.0 - p
-    };
-    let q = adapters::picks::score::map_probability(p_a, game.format);
-    let score = adapters::picks::score::distribution(q, game.format)
-        .into_iter()
-        .filter(|s| (s.team_a > s.team_b) == (pick.team_id == game.team_a.id))
-        .max_by(|a, b| a.probability.total_cmp(&b.probability));
-    pick.score = score.map(|s| crate::Score {
-        team_a: s.team_a,
-        team_b: s.team_b,
+fn complete_prediction(
+    game: &Match,
+    lineups: Option<&MatchLineups>,
+    form_book: Option<&adapters::picks::mvp::FormBook>,
+    pick: &mut Prediction,
+) {
+    if let Some(p) = pick.rationale.get("p_win").and_then(|p| p.as_f64()) {
+        let p_a = if pick.team_id == game.team_a.id {
+            p
+        } else {
+            1.0 - p
+        };
+        let q = adapters::picks::score::map_probability(p_a, game.format);
+        let score = adapters::picks::score::distribution(q, game.format)
+            .into_iter()
+            .filter(|s| (s.team_a > s.team_b) == (pick.team_id == game.team_a.id))
+            .max_by(|a, b| a.probability.total_cmp(&b.probability));
+        pick.score = score.map(|s| crate::Score {
+            team_a: s.team_a,
+            team_b: s.team_b,
+        });
+        if let Some(score) = score {
+            pick.rationale["p_score"] = serde_json::json!(score.probability);
+        } else if let Some(rationale) = pick.rationale.as_object_mut() {
+            rationale.remove("p_score");
+        }
+    }
+    let mvp = lineups.zip(form_book).and_then(|(lineups, book)| {
+        let candidates = if pick.team_id == game.team_a.id {
+            &lineups.team_a
+        } else if pick.team_id == game.team_b.id {
+            &lineups.team_b
+        } else {
+            return None;
+        };
+        book.best_of(candidates)
     });
-    if let Some(score) = score {
-        pick.rationale["p_score"] = serde_json::json!(score.probability);
+    pick.mvp_player_id = mvp.as_ref().map(|p| p.player_id);
+    if let Some(player) = mvp {
+        pick.rationale["mvp_form"] = serde_json::json!(player.rating);
     } else if let Some(rationale) = pick.rationale.as_object_mut() {
-        rationale.remove("p_score");
+        rationale.remove("mvp_form");
     }
 }
 /// The forecast log's row for what the forecaster decided one Match from.
@@ -645,6 +712,7 @@ struct Unadjusted<'a> {
     token: &'a str,
     league: i64,
     dossier: &'a Dossier,
+    lineups: Option<&'a MatchLineups>,
     tier: Tier,
     now: Instant,
     run_id: i64,

@@ -657,6 +657,12 @@ async fn the_mvp_is_the_best_decayed_rating_of_the_winners_previous_five() {
     // A player with no visible series is the prior.
     let nobody = book.form(999);
     assert_eq!((nobody.rating, nobody.adr, nobody.series), (1.0, 75.0, 0));
+    // `best_of` restricts to the given lineup and skips unrated players (999)
+    // even when rated players are below 1.0, breaking ties by ADR then id.
+    assert_eq!(book.best_of(&[999, 1, 2, 4, 5]).unwrap().player_id, 2);
+    assert_eq!(book.best_of(&[999, 4, 5]).unwrap().player_id, 5);
+    assert_eq!(book.best_of(&[999, 998]), None);
+    assert_eq!(book.best_of(&[]), None);
     // Beta's newest record lists one player: no lineup data; delta has none.
     for team in ["beta", "delta"] {
         let s = book.suggest(team);

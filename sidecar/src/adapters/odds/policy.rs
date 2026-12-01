@@ -24,6 +24,7 @@ impl DecisionPolicy for MarketOnly {
         };
         Ok(Some(Prediction {
             score: None,
+            mvp_player_id: None,
             team_id,
             rationale: json!({
                 "p_win": probability,

@@ -252,6 +252,7 @@ impl Promotion {
         let a = p >= 0.5;
         Ok(Some(Prediction {
             score: None,
+            mvp_player_id: None,
             team_id: if a {
                 view.game.team_a.id
             } else {

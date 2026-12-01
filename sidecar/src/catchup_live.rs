@@ -155,6 +155,7 @@ fn flipped(
     let market_fav_a = run.view.market().ok().flatten().map(|m| m >= 0.5);
     Prediction {
         score: None,
+        mvp_player_id: None,
         team_id: to.id,
         rationale: json!({
             "summary": summary,
