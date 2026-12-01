@@ -148,6 +148,9 @@ fn debug_output_shows_no_secret_and_no_invite_link() {
         context: Default::default(),
         llm: Default::default(),
         debate: Default::default(),
+        catch_up: Default::default(),
+        pickem_forecast: Default::default(),
+        feature_store: None,
     };
     shown += &format!("{config:?}");
     for secret in [BOT_SECRET, TOKEN, "INVITEcode_0123456789"] {

@@ -3,15 +3,29 @@ name = "kallbet-ai"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+# The iOS TLS/HTTP2-impersonating HLTV transport of the shared `hltv-client`
+# (tickets #36, #68). Needed for any request to the real HLTV. Off by default;
+# the sidecar image enables it with the build argument KALLBET_AI_FEATURES
+# (docs/deploy.md, "HLTV impersonation build").
+hltv-impersonate = ["hltv-client/impersonate"]
+# Audit store without fsync or an on-disk journal. Never enabled by a build
+# of the sidecar itself: only the dev-dependency on this crate below turns it
+# on, so `cargo test` is fast and the shipped binary keeps full durability.
+test-fast-sqlite = []
+
 [dependencies]
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["serde", "std", "clock"] }
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
 hex = "0.4.3"
+hltv-client = { path = "../hltv-client" }
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "gzip", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
@@ -22,6 +36,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+kallbet-ai = { path = ".", features = ["test-fast-sqlite"] }
 kallbet = { path = ".." }
 axum = "0.8.9"
 tempfile = "3.27.0"

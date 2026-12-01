@@ -116,3 +116,50 @@ _Avoid_: Provider, feed, API
 
 **Override**:
 A manual correction by a League Admin to a Match's time, result, teams or visibility, which takes precedence over every Data Source. An Override applies only within its own League.
+
+### Research
+
+**Signal Lab**:
+The sidecar's evaluation of Candidate Signals over completed Matches under one fixed protocol (walk-forward by Event, log-loss against the anchor, an Event-level bootstrap and a written verdict rule; since `signal-lab/3` a signal is promoted only if it also picks no fewer winners: its accuracy interval may not lie wholly below zero), with no network. Only its LLM track calls an LLM provider, and only under a Run Budget; a rerun from recorded answers calls none.
+_Avoid_: Experiment, A/B test
+
+**Candidate Signal**:
+A named criterion the Signal Lab evaluates: a point-in-time estimate of a Match from data observed before its cutoff and parameters fitted on earlier Events. It reaches a live bot only if its verdict is `promote` and the operator selects it.
+_Avoid_: Feature (alone), factor (a Rationale's factor is something else)
+
+**Combiner**:
+The Signal Lab's regularised logistic model over the logits of the market line and the Valve rating plus the features of Candidate Signals, fitted walk-forward and pulled towards the anchor's weights (so with no training Match it is the anchor).
+
+**Holdout**:
+The Matches no fitting and no selection step of the Signal Lab may read: PGL Major Singapore 2026 Stage 2, Stage 3 and Playoffs, and every Event completed after spec #33 was published. The combination frozen by forward selection is evaluated on it once, last; until a Holdout Match is played the report says the Holdout is pending.
+_Avoid_: Test set, validation set
+
+**Anchor**:
+The reference estimate every research result is measured against: the de-vigged market line and the Valve rating blended 0.8 / 0.2 in logit (either alone when the other is missing; `debate::base`). It picks winners as well as anything measured, but its probabilities are over-confident.
+_Avoid_: Baseline (alone), consensus
+
+**Forecaster**:
+A trained model that gives a calibrated P(team A wins) for any two teams, a format and a cutoff: `lgbm-ext`, `logreg-ext` or their `ensemble`. A bot uses one only when the operator selects the `Forecaster` policy; without inputs or a valid model it falls back to the Anchor and says why.
+_Avoid_: Predictor, AI (the Oracle is the LLM debate)
+
+**Catch-up**:
+A bot's per-League choice to take the underdog when that raises its chance of finishing first, decided by backward induction (the DP) on the published Leaderboard, the Matches left and a calibrated probability. It refuses the raw Anchor.
+_Avoid_: Tilt, gamble mode
+
+**Feature Store**:
+The sidecar's append-only record of what was known when: finished Matches, HLTV match records and pages, ranking weeks, Valve standings and market quotes, each with when it was fetched and when it finished. A Forecaster reads only rows finished before the Match's cutoff.
+
+**Stop Rule**:
+The first HTTP 403, 429 or Cloudflare challenge from HLTV stops every HLTV request, survives restarts and stays until the operator clears it: no retry, no evasion.
+
+**Operator**:
+The person who runs the KallBet server and sidecar: picks bot policies, clears a Stop Rule, reads the monitoring page (the Users listed in `KALLBET_OPERATOR_USER_IDS`).
+_Avoid_: Admin (a League Admin manages one League)
+
+**Run Budget**:
+The number of CLI runs per subscription that a Signal Lab run may spend, given by the operator; without one the lab calls no provider. A subscription whose budget is spent is not called again in that run.
+_Avoid_: Quota (that is the subscription's own limit)
+
+**Seating**:
+Which subscription sits as Market Advocate, Devil's Advocate and Chief Arbiter in the debate. The Signal Lab compares seatings on the Matches with a roster flag (a pre-cutoff roster fact with a stand-in).
+_Avoid_: Lineup (that is a team's five)

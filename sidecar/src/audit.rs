@@ -5,13 +5,24 @@ pub struct Audit {
     pub(crate) db: SqlitePool,
 }
 impl Audit {
+    /// The SQLite pool of the sidecar's file, for read-only monitoring probes.
+    pub fn pool(&self) -> SqlitePool {
+        self.db.clone()
+    }
     pub async fn open(path: &Path) -> Result<Self> {
-        let db = SqlitePool::connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
-        .await?;
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        // Tests only (the crate's own dev-dependency turns the feature on):
+        // the audit file lives in a temp dir and is thrown away, so skip the
+        // fsyncs and on-disk journal that make every audit write slow on
+        // Windows. The rollback journal stays (in memory), so transactions
+        // still roll back.
+        #[cfg(feature = "test-fast-sqlite")]
+        let options = options
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Memory)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+        let db = SqlitePool::connect_with(options).await?;
         sqlx::migrate!("./migrations").run(&db).await?;
         Ok(Self { db })
     }
@@ -36,6 +47,24 @@ impl Audit {
         .bind(source)
         .fetch_all(&self.db)
         .await?)
+    }
+    /// Dated RSS articles both published and first fetched before the replay instant.
+    pub async fn news_before(&self, cutoff: Instant) -> Result<Vec<AsOf<NewsItem>>> {
+        let rows = sqlx::query_as::<_, (Instant, Vec<u8>)>(
+            "SELECT observed_at, payload FROM raw_feed_snapshots
+             WHERE source = 'rss:item' AND observed_at < ? ORDER BY observed_at, id",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.db)
+        .await?;
+        let mut items = Vec::new();
+        for (seen, payload) in rows {
+            let item: NewsItem = serde_json::from_slice(&payload)?;
+            if item.published_at < cutoff {
+                items.push(AsOf::new(item, seen, cutoff)?);
+            }
+        }
+        Ok(items)
     }
     pub async fn record_vrs(&self, markdown: &str, observed_at: Instant) -> Result<()> {
         sqlx::query("INSERT INTO vrs_snapshots(observed_at,content_hash,markdown) VALUES(?,?,?) ON CONFLICT DO NOTHING").bind(observed_at).bind(crate::digest(markdown.as_bytes())).bind(markdown).execute(&self.db).await?;

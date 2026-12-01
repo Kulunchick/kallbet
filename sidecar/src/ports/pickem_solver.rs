@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 #[async_trait::async_trait]
 pub trait PickemStep: Send + Sync {
+    /// `forecast`: the bot's forecaster, when it opted into the forecaster
+    /// Pick'em (#74); `None` for every other bot.
+    #[allow(clippy::too_many_arguments)]
     async fn tick(
         &self,
         platform: &dyn LeaguePlatform,
@@ -11,6 +14,7 @@ pub trait PickemStep: Send + Sync {
         league: i64,
         now: Instant,
         audit: &Audit,
+        forecast: Option<crate::adapters::pickem::PickemForecast<'_>>,
     ) -> Result<Vec<StageFailure>>;
 }
 
@@ -82,6 +86,52 @@ impl RandomSource for SeededRng {
     }
 }
 
+/// P(`first` beats `second`) in a series of `format` (#74): the forecaster's
+/// probability, or the anchor's in its place (`anchor`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeriesProbability {
+    pub first: i64,
+    pub second: i64,
+    pub format: Format,
+    pub p: f64,
+    pub anchor: bool,
+}
+
+/// What a forecaster Pick'em maximises over the 3-0 / 0-3 / advance slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickemStrategy {
+    /// Strategy B: the simulated chance of at least five correct picks.
+    #[default]
+    AtLeastFive,
+    /// Strategy A: the simulated expected number of correct picks.
+    ExpectedPoints,
+}
+
+/// How a forecaster Pick'em is solved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForecastPlan {
+    pub strategy: PickemStrategy,
+    pub runs: usize,
+}
+
+/// What the simulation gave for the submitted Swiss slip.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SwissForecast {
+    pub strategy: PickemStrategy,
+    pub runs: usize,
+    pub expected_points: f64,
+    pub p_at_least_five: f64,
+}
+
+/// A solved Pick'em: the payload, and for a forecaster Swiss Stage what the
+/// simulation says of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolvedPickem {
+    pub payload: serde_json::Value,
+    pub forecast: Option<SwissForecast>,
+}
+
 /// #28 implements the deterministic solver and its League-level scheduling adapter.
 pub trait PickemSolver: Send + Sync {
     fn solve(
@@ -90,4 +140,24 @@ pub trait PickemSolver: Send + Sync {
         ratings: &[AsOf<PairwiseProbability>],
         cutoff: Instant,
     ) -> Result<Option<serde_json::Value>>;
+
+    /// A Pick'em from the forecaster's series probabilities (#74). `ratings`
+    /// (the anchor's) still give the seed order. A solver without a forecaster
+    /// path answers as `solve`.
+    fn solve_forecast(
+        &self,
+        stage: &AsOf<serde_json::Value>,
+        ratings: &[AsOf<PairwiseProbability>],
+        series: &[AsOf<SeriesProbability>],
+        plan: ForecastPlan,
+        cutoff: Instant,
+    ) -> Result<Option<SolvedPickem>> {
+        let _ = (series, plan);
+        Ok(self
+            .solve(stage, ratings, cutoff)?
+            .map(|payload| SolvedPickem {
+                payload,
+                forecast: None,
+            }))
+    }
 }

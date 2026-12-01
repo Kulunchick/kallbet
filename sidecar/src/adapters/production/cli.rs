@@ -4,6 +4,11 @@
 //! kallbet-ai [run] [--once]   the periodic loop (the default); --once = one tick, then exit
 //! kallbet-ai health           exit 0 when the heartbeat file says the loop is alive
 //! kallbet-ai backtest ...     retrospective benchmark (ticket #31)
+//! kallbet-ai lab ...          Signal Lab: Candidate Signals under the fixed protocol (ticket #34)
+//! kallbet-ai hltv-collect ... offline historical HLTV match collector (ticket #36)
+//! kallbet-ai feature-store ... forecaster feature store: backfill, collectors (ticket #69)
+//! kallbet-ai hltv ...         HLTV stop and budget: status, stops, clear-stop (ticket #68)
+//! kallbet-ai forecast ...     where to pick: the forecaster on the upcoming Matches (operator)
 //! ```
 use super::{
     logging,
@@ -15,7 +20,7 @@ use crate::{adapters::baseline::SystemClock, *};
 use std::process::ExitCode;
 use tracing::{info, warn};
 
-pub const USAGE: &str = "usage: kallbet-ai [run [--once] | health | backtest ...]\n\
+pub const USAGE: &str = "usage: kallbet-ai [run [--once] | health | backtest ... | lab ... | hltv-collect ... | hltv ... | feature-store ... | forecast ...]\n\
 configuration: SIDECAR_CONFIG (JSON file), KALLBET_BOT_SECRET and the SIDECAR_* variables;\n\
 see docs/sidecar.md";
 
@@ -24,6 +29,11 @@ pub enum Command {
     Run { once: bool },
     Health,
     Backtest(Vec<String>),
+    Lab(Vec<String>),
+    HltvCollect(Vec<String>),
+    FeatureStore(Vec<String>),
+    Hltv(Vec<String>),
+    Forecast(Vec<String>),
     Help,
 }
 pub fn parse(args: &[String]) -> Result<Command> {
@@ -37,6 +47,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
         },
         Some("health") => Ok(Command::Health),
         Some("backtest") => Ok(Command::Backtest(args.map(String::from).collect())),
+        Some("lab") => Ok(Command::Lab(args.map(String::from).collect())),
+        Some("hltv-collect") => Ok(Command::HltvCollect(args.map(String::from).collect())),
+        Some("feature-store") => Ok(Command::FeatureStore(args.map(String::from).collect())),
+        Some("hltv") => Ok(Command::Hltv(args.map(String::from).collect())),
+        Some("forecast") => Ok(Command::Forecast(args.map(String::from).collect())),
         Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some(other) => Err(format!("unknown command {other:?}").into()),
     }
@@ -65,10 +80,62 @@ async fn execute(args: Vec<String>, redactor: &Redactor) -> Result<ExitCode> {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Health => health(&Settings::from_env()?),
+        Command::Health => health(&Settings::from_env()?).await,
         Command::Backtest(args) => backtest(&args, redactor).await,
+        Command::Lab(args) => lab(&args, redactor).await,
+        Command::HltvCollect(args) => hltv_collect(&args, redactor).await,
+        Command::FeatureStore(args) => feature_store(&args, redactor).await,
+        Command::Hltv(args) => {
+            println!("{}", crate::adapters::hltv::cli::run(&args, &SystemClock).await?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Forecast(args) => forecast(&args, redactor).await,
         Command::Run { once } => run(Settings::from_env()?, once, redactor).await,
     }
+}
+
+/// Offline historical HLTV match collector (ticket #36); logs go through the redactor.
+async fn hltv_collect(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
+    let filter = std::env::var("SIDECAR_LOG").unwrap_or_else(|_| "info".into());
+    let subscriber = logging::subscriber(
+        redactor.clone(),
+        stderr_sink(),
+        &filter,
+        super::settings::LogFormat::Text,
+    )?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    println!("{}", crate::adapters::hltv_research::cli::run(args).await?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The forecaster feature store (ticket #69); logs go through the redactor.
+async fn feature_store(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
+    let filter = std::env::var("SIDECAR_LOG").unwrap_or_else(|_| "info".into());
+    let subscriber = logging::subscriber(
+        redactor.clone(),
+        stderr_sink(),
+        &filter,
+        super::settings::LogFormat::Text,
+    )?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    println!("{}", crate::adapters::feature_store::cli::run(args).await?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Where to pick (operator): the forecaster on the upcoming Matches; logs
+/// (warnings only by default, without sqlx's slow-statement notes on a large
+/// store) go to stderr through the redactor, the table or JSON to stdout.
+async fn forecast(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
+    let filter = std::env::var("SIDECAR_LOG").unwrap_or_else(|_| "warn,sqlx=error".into());
+    let subscriber = logging::subscriber(
+        redactor.clone(),
+        stderr_sink(),
+        &filter,
+        super::settings::LogFormat::Text,
+    )?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    println!("{}", crate::adapters::picks::cli::run(args).await?);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The retrospective benchmark (ticket #31); logs go to stderr through the redactor.
@@ -85,7 +152,21 @@ async fn backtest(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn health(settings: &Settings) -> Result<ExitCode> {
+/// The Signal Lab (ticket #34); logs go to stderr through the redactor.
+async fn lab(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
+    let filter = std::env::var("SIDECAR_LOG").unwrap_or_else(|_| "info".into());
+    let subscriber = logging::subscriber(
+        redactor.clone(),
+        stderr_sink(),
+        &filter,
+        super::settings::LogFormat::Text,
+    )?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    println!("{}", crate::adapters::lab::cli::run(args).await?);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn health(settings: &Settings) -> Result<ExitCode> {
     let health = match &settings.health_file {
         Some(path) => super::Health::new(path),
         None => settings.health_for(&Config::load(&settings.config_path)?),
@@ -95,15 +176,36 @@ fn health(settings: &Settings) -> Result<ExitCode> {
         .map_err(|e| e.to_string())
         .and_then(|beat| beat.verdict(SystemClock.now(), &settings.limits()))
     {
-        Ok(line) => {
-            println!("{line}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(line) => match hltv_stop_alert(settings).await? {
+            // An open HLTV stop is the operator's to clear (ticket #68).
+            Some(alert) => {
+                println!("unhealthy: {alert}");
+                Ok(ExitCode::FAILURE)
+            }
+            None => {
+                println!("{line}");
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Err(reason) => {
             println!("unhealthy: {reason}");
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// The open HLTV stop, when HLTV collection is enabled on this sidecar.
+async fn hltv_stop_alert(settings: &Settings) -> Result<Option<String>> {
+    use hltv_client::GuardStore;
+    if !crate::adapters::hltv::HltvSettings::from_env()?.enabled {
+        return Ok(None);
+    }
+    let config = Config::load(&settings.config_path)?;
+    let store = crate::adapters::hltv::SqliteGuardStore::open(&config.audit_file).await?;
+    Ok(store
+        .open_stop()
+        .await?
+        .map(|stop| crate::adapters::hltv::alert_text(&stop)))
 }
 
 async fn run(settings: Settings, once: bool, redactor: &Redactor) -> Result<ExitCode> {

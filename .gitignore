@@ -30,3 +30,4 @@ kallbet.env
 
 # Python bytecode of the data scripts
 __pycache__/
+/sidecar/scripts/retrain/.venv/

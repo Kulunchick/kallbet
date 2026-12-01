@@ -36,6 +36,7 @@ impl PickemStep for Noop {
         _: i64,
         _: Instant,
         _: &Audit,
+        _: Option<crate::adapters::pickem::PickemForecast<'_>>,
     ) -> Result<Vec<StageFailure>> {
         Ok(vec![])
     }

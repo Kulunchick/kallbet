@@ -31,8 +31,23 @@ pub enum OnFailure {
 }
 pub struct Sidecar {
     pub bots: Vec<BotProfile>,
+    pub(crate) promotions: std::collections::HashMap<String, crate::promotion::Promotion>,
+    /// Bots that opted into the DP catch-up policy (ticket #73), by bot key.
+    pub(crate) catch_ups: std::collections::HashMap<String, crate::catchup::CatchUpConfig>,
+    /// Bots on the `Forecaster` policy (ticket #72), by bot key.
+    pub(crate) forecasters:
+        std::collections::HashMap<String, crate::forecaster::live::LiveForecaster>,
+    /// Bots that opted into the forecaster Pick'em (ticket #74), by bot key.
+    pub(crate) pickem_forecasts:
+        std::collections::HashMap<String, crate::adapters::pickem::PickemForecastConfig>,
+    /// The forecaster's feature store: `SqliteFeatureStore` (#69) when a bot
+    /// runs the `Forecaster` policy (`Config::feature_store`), else none.
+    pub feature_store: Arc<dyn crate::forecaster::live::FeatureSource>,
     pub audit: Audit,
     pub ports: Ports,
+    /// Monitoring of the forecaster and the collectors (ticket #75); `None`
+    /// pushes and sends nothing.
+    pub monitor: Option<crate::monitoring::Monitor>,
     pub on_failure: OnFailure,
     /// Invite Links (bot key, link) that answered `invite_invalid` or
     /// `league_archived` in this run: logged once, then skipped.
@@ -56,12 +71,26 @@ impl Sidecar {
     pub fn new(bots: Vec<BotProfile>, audit: Audit, ports: Ports) -> Self {
         Self {
             bots,
+            promotions: Default::default(),
+            catch_ups: Default::default(),
+            forecasters: Default::default(),
+            pickem_forecasts: Default::default(),
+            feature_store: Arc::new(crate::forecaster::live::NoFeatureStore),
             audit,
             ports,
+            monitor: None,
             on_failure: OnFailure::Isolate,
             dead_invites: Default::default(),
             tokens: Default::default(),
         }
+    }
+    /// A bot's forecaster for the Pick'em step, when it opted in (#74).
+    fn pickem_forecast(&self, bot: &BotProfile) -> Option<crate::adapters::pickem::PickemForecast<'_>> {
+        Some(crate::adapters::pickem::PickemForecast {
+            forecaster: self.forecasters.get(&bot.bot_key)?,
+            store: self.feature_store.as_ref(),
+            config: *self.pickem_forecasts.get(&bot.bot_key)?,
+        })
     }
     pub fn on_failure(mut self, on_failure: OnFailure) -> Self {
         self.on_failure = on_failure;
@@ -71,16 +100,52 @@ impl Sidecar {
         let now = self.ports.clock.now();
         let mut submitted = 0;
         let mut error = None;
+        // A model the retrain job (#71) published since the last tick is
+        // picked up here; one that does not load keeps the model in use.
+        for forecaster in self.forecasters.values() {
+            forecaster.refresh();
+        }
         for bot in &self.bots {
             match self.tick_bot(bot, now).await {
                 Ok(n) => submitted += n,
                 Err(e) => error = Some(e),
             }
         }
+        self.monitor_step(now).await;
         match error {
             Some(e) => Err(e),
             None => Ok(submitted),
         }
+    }
+    /// Pushes the monitoring report and sends the daily summary when due. A
+    /// failure is logged and never fails the tick.
+    async fn monitor_step(&self, now: Instant) {
+        let Some(monitor) = &self.monitor else { return };
+        let platform = self.ports.platform.clone();
+        let stepped = monitor
+            .step(&self.audit, now, |report| async move {
+                platform.publish_monitoring(&report).await
+            })
+            .await;
+        if let Err(e) = stepped {
+            tracing::warn!(error = %e, "monitoring step failed");
+        }
+    }
+    /// Scores `bot`'s forecasts whose Match has a result.
+    async fn score_forecasts(&self, bot: &BotProfile, token: &str, league: i64, now: Instant) -> Result<()> {
+        if !self.forecasters.contains_key(&bot.bot_key) {
+            return Ok(());
+        }
+        let waiting = self.audit.unscored_matches(&bot.bot_key).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        for result in self.ports.platform.results(token, league).await? {
+            if waiting.contains(&result.match_id) {
+                self.audit.score_forecasts(result, now).await?;
+            }
+        }
+        Ok(())
     }
     /// Logs and records a failed step, unless it must end the tick: a leak
     /// always does, and with `OnFailure::Abort` every failure does.
@@ -182,10 +247,11 @@ impl Sidecar {
                 league: Some(league),
                 ..At::default()
             };
+            let forecast = self.pickem_forecast(bot);
             let pickem = self
                 .ports
                 .pickem
-                .tick(platform, token, bot, league, now, &self.audit)
+                .tick(platform, token, bot, league, now, &self.audit, forecast)
                 .await;
             match pickem {
                 Ok(failures) => {
@@ -199,6 +265,9 @@ impl Sidecar {
                 }
                 Err(e) => self.failed(bot, now, "pickem", at, e).await?,
             }
+            if let Err(e) = self.score_forecasts(bot, token, league, now).await {
+                self.failed(bot, now, "score", at, e).await?;
+            }
             let matches = match platform.matches(token, league).await {
                 Ok(matches) => matches,
                 Err(e) => {
@@ -206,7 +275,7 @@ impl Sidecar {
                     continue;
                 }
             };
-            for (game, has_pick) in matches {
+            for (game, has_pick) in matches.iter().cloned() {
                 let until = game.scheduled_start.map(|start| start - now);
                 if until.is_some_and(|d| d <= HARD_LOCK_LEAD) {
                     continue;
@@ -222,7 +291,10 @@ impl Sidecar {
                     match_id: Some(game.id),
                     ..at
                 };
-                match self.predict(bot, token, league, game, tier, now).await {
+                match self
+                    .predict(bot, token, league, game, tier, now, &matches)
+                    .await
+                {
                     Ok(n) => submitted += n,
                     Err(e) => self.failed(bot, now, "predict", at, e).await?,
                 }
@@ -248,6 +320,7 @@ impl Sidecar {
             .transpose()
             .map_err(|_| LlmError::InvalidOutput)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn predict(
         &self,
         bot: &BotProfile,
@@ -256,6 +329,7 @@ impl Sidecar {
         game: Match,
         tier: Tier,
         now: Instant,
+        listed: &[(Match, bool)],
     ) -> Result<usize> {
         let (now, market) = self
             .ports
@@ -275,6 +349,58 @@ impl Sidecar {
             .map(|c| c.at(now).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         facts.sort_by_cached_key(serde_json::Value::to_string);
+        // A promoted Signal Lab criterion (ticket #47), computed from the same
+        // ports the lab replays, or the calibrated forecaster (#72): recorded
+        // in the dossier the audit keeps.
+        let view =
+            || adapters::lab::MatchView::live(game.clone(), now, signal.clone(), market.clone());
+        let criterion = if let Some(promotion) = self.promotions.get(&bot.bot_key) {
+            let view = view();
+            let live = promotion.live(&view)?;
+            Some(Criterion::Promotion(promotion, view, live))
+        } else if let Some(forecaster) = self.forecasters.get(&bot.bot_key) {
+            let view = view();
+            let outcome = forecaster.live(self.feature_store.as_ref(), &view).await?;
+            Some(Criterion::Forecaster(forecaster, view, outcome))
+        } else {
+            None
+        };
+        if let Some(criterion) = &criterion {
+            let live = criterion.live();
+            let live_data = match (&live.available, &live.reason) {
+                (true, _) => "available".to_string(),
+                (false, Some(why)) => format!("unavailable ({why}): the anchor decided"),
+                (false, None) => "unavailable: the anchor decided".to_string(),
+            };
+            let fact = match criterion {
+                Criterion::Promotion(promotion, ..) => {
+                    if !live.available {
+                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, criterion = %promotion.label,
+                            live_data = %live_data, "no live data for the promoted criterion; deciding from the anchor");
+                    }
+                    serde_json::json!({"promotion": {
+                        "criterion": promotion.identity,
+                        "live_data": live_data,
+                    }})
+                }
+                Criterion::Forecaster(forecaster, ..) => {
+                    if !live.available {
+                        tracing::warn!(bot = %bot.bot_key, match_id = game.id, model = %forecaster.identity(),
+                            live_data = %live_data, "no forecast; deciding from the anchor");
+                    }
+                    let notes = forecaster.notes();
+                    let mut fact = serde_json::json!({"forecaster": {
+                        "model": forecaster.identity(),
+                        "live_data": live_data,
+                    }});
+                    if !notes.is_empty() {
+                        fact["forecaster"]["model_notes"] = serde_json::json!(notes);
+                    }
+                    fact
+                }
+            };
+            facts.push(fact);
+        }
         let dossier = Dossier {
             game,
             signal: signal.as_ref().map(|s| s.at(now).cloned()).transpose()?,
@@ -289,6 +415,60 @@ impl Sidecar {
         let prediction = match state {
             Decision::Complete => return Ok(0),
             Decision::Submit(pick) => pick,
+            Decision::Pending if criterion.is_some() => {
+                let Some(criterion) = &criterion else {
+                    unreachable!()
+                };
+                let pick = criterion.prediction(tier)?;
+                let pick = match (pick, self.catch_ups.get(&bot.bot_key)) {
+                    (Some(pick), Some(cfg)) => {
+                        // The later Matches' probabilities come from the same criterion.
+                        let promoted;
+                        let forecasted;
+                        let probability: &dyn crate::catchup::ProbabilityInput = match criterion {
+                            Criterion::Promotion(promotion, ..) => {
+                                promoted = crate::catchup_live::PromotedInput {
+                                    promotion,
+                                    ports: &self.ports,
+                                };
+                                &promoted
+                            }
+                            Criterion::Forecaster(forecaster, ..) => {
+                                forecasted = crate::forecaster::live::ForecasterInput {
+                                    forecaster,
+                                    store: self.feature_store.as_ref(),
+                                    odds: self.ports.odds.as_ref(),
+                                    signal: self.ports.signal.as_ref(),
+                                    clock: self.ports.clock.as_ref(),
+                                };
+                                &forecasted
+                            }
+                        };
+                        let run = crate::catchup_live::Run {
+                            bot,
+                            cfg,
+                            token,
+                            league,
+                            probability,
+                            view: criterion.view(),
+                            live: criterion.live(),
+                            listed,
+                            tier,
+                            now,
+                        };
+                        Some(self.catch_up(run, pick).await?)
+                    }
+                    (pick, _) => pick,
+                };
+                self.audit.decide(run_id, pick.as_ref()).await?;
+                if let Criterion::Forecaster(forecaster, view, outcome) = criterion {
+                    self.audit
+                        .record_forecast(&forecast_record(bot, forecaster, view, outcome, pick.as_ref(), now)?)
+                        .await?;
+                }
+                let Some(pick) = pick else { return Ok(0) };
+                pick
+            }
             Decision::Pending => match self.adjustment(bot, &dossier, tier).await {
                 Ok(adjustment) => {
                     let pick = self.ports.policy.decide(bot, &dossier, tier, adjustment)?;
@@ -353,6 +533,67 @@ impl Sidecar {
             .submitted_unadjusted(run_id, now, &error.to_string(), &pick)
             .await?;
         Ok(1)
+    }
+}
+/// The forecast log's row for what the forecaster decided one Match from.
+fn forecast_record(
+    bot: &BotProfile,
+    forecaster: &crate::forecaster::live::LiveForecaster,
+    view: &adapters::lab::MatchView,
+    outcome: &crate::forecaster::live::Outcome,
+    pick: Option<&Prediction>,
+    now: Instant,
+) -> Result<crate::monitoring::log::Forecast> {
+    let anchor_p = view.anchor()?;
+    Ok(crate::monitoring::log::Forecast {
+        bot: bot.bot_key.clone(),
+        match_id: view.game.id,
+        event_id: view.game.event_id,
+        team_a_id: view.game.team_a.id,
+        team_b_id: view.game.team_b.id,
+        variant: forecaster.variant().label().to_owned(),
+        model_version: forecaster.version().unwrap_or_else(|| "unavailable".into()),
+        p: outcome.live.probability.or(anchor_p).unwrap_or(0.5),
+        pick_team_id: pick.map(|p| p.team_id),
+        fallback_reason: outcome.fallback.as_ref().map(|f| f.kind().to_owned()),
+        fallback_detail: outcome.fallback.as_ref().map(|f| f.detail().to_owned()),
+        anchor_p,
+        forecasted_at: now,
+    })
+}
+
+/// What a promoted criterion or the forecaster made of a Match.
+enum Criterion<'a> {
+    Promotion(
+        &'a crate::promotion::Promotion,
+        adapters::lab::MatchView,
+        crate::promotion::Live,
+    ),
+    Forecaster(
+        &'a crate::forecaster::live::LiveForecaster,
+        adapters::lab::MatchView,
+        crate::forecaster::live::Outcome,
+    ),
+}
+impl Criterion<'_> {
+    fn live(&self) -> &crate::promotion::Live {
+        match self {
+            Self::Promotion(_, _, live) => live,
+            Self::Forecaster(_, _, outcome) => &outcome.live,
+        }
+    }
+    fn view(&self) -> &adapters::lab::MatchView {
+        match self {
+            Self::Promotion(_, view, _) | Self::Forecaster(_, view, _) => view,
+        }
+    }
+    fn prediction(&self, tier: Tier) -> Result<Option<Prediction>> {
+        match self {
+            Self::Promotion(promotion, view, live) => promotion.prediction(view, live, tier),
+            Self::Forecaster(forecaster, view, outcome) => {
+                forecaster.prediction(view, outcome, tier)
+            }
+        }
     }
 }
 /// A run whose LLM gave no answer.
