@@ -145,3 +145,48 @@ pub async fn lineups_for_event(
     }
     Ok(lineups)
 }
+
+/// The stored lineups of one Match, per team, in the announced order (empty
+/// when none are stored). Read through [`crate::api::matches::MatchLineups::of`]
+/// to get the lineups of the Match's current teams.
+pub async fn lineups_for_match(
+    db: &mut sqlx::SqliteConnection,
+    id: MatchId,
+) -> Result<HashMap<TeamId, Vec<LineupPlayer>>, sqlx::Error> {
+    let rows: Vec<(TeamId, i64, String)> = sqlx::query_as(
+        "SELECT l.team_id, p.id, p.nickname
+         FROM match_lineups l JOIN players p ON p.id = l.player_id
+         WHERE l.match_id = ? ORDER BY l.position",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+    let mut teams: HashMap<TeamId, Vec<LineupPlayer>> = HashMap::new();
+    for (team, player_id, nickname) in rows {
+        teams.entry(team).or_default().push(LineupPlayer {
+            id: player_id,
+            nickname,
+        });
+    }
+    Ok(teams)
+}
+
+/// The nicknames of players by HLTV id, for the ids of MVP Picks. A pick may
+/// name a player who left the lineup, so the card cannot take it from there.
+pub async fn nicknames(
+    db: &mut sqlx::SqliteConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    let mut names = HashMap::new();
+    for id in ids {
+        if let Some((nickname,)) =
+            sqlx::query_as::<_, (String,)>("SELECT nickname FROM players WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *db)
+                .await?
+        {
+            names.insert(*id, nickname);
+        }
+    }
+    Ok(names)
+}

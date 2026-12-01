@@ -22,6 +22,9 @@ pub struct Prediction {
     /// #79: the Exact Score, in the Match's team order as stored (read it
     /// through `domain::exact_score::oriented`); `null` without one.
     pub score: Option<MatchScore>,
+    /// #82: the MVP Pick, an HLTV player id; `null` without one. It may name a
+    /// player who has since left the announced lineup.
+    pub mvp_player_id: Option<i64>,
     pub updated_at: DateTime<Utc>,
     /// #23: never serialized with the Prediction itself. It leaves the server
     /// only through `api::matches::predictions_view`, once revealed.
@@ -37,6 +40,7 @@ struct Row {
     team_id: TeamId,
     score_a: Option<u8>,
     score_b: Option<u8>,
+    mvp_player_id: Option<i64>,
     updated_at: DateTime<Utc>,
     rationale_json: Option<String>,
 }
@@ -51,6 +55,7 @@ impl From<Row> for Prediction {
                 (Some(team_a), Some(team_b)) => Some(MatchScore { team_a, team_b }),
                 _ => None,
             },
+            mvp_player_id: row.mvp_player_id,
             updated_at: row.updated_at,
             // Only the upserts write it, from a validated Rationale; text
             // that does not read back is treated as none.
@@ -74,32 +79,37 @@ impl Prediction {
 /// What one Prediction write sets: the winner pick and every optional part.
 /// The Prediction is replaced as a whole, so a part left `None` is cleared.
 ///
-/// Adding a part (#82's MVP Pick): a field here, its columns in [`COLUMNS`],
+/// Adding a part: a field here, its columns in [`COLUMNS`],
 /// [`INSERT`] and [`ON_CONFLICT`], and its binds in [`bind_write`].
 #[derive(Debug, Clone, Copy)]
 pub struct PredictionWrite<'a> {
     pub team: TeamId,
     /// Validated by `domain::exact_score::validate`.
     pub score: Option<MatchScore>,
+    /// #82: validated by `domain::mvp_pick::validate`.
+    pub mvp_player_id: Option<i64>,
     /// Validated by `Rationale::parse`.
     pub rationale: Option<&'a Rationale>,
 }
 
 /// The columns of a Prediction as every query here reads it back.
-const COLUMNS: &str = "match_id, user_id, team_id, score_a, score_b, updated_at, rationale_json";
+const COLUMNS: &str =
+    "match_id, user_id, team_id, score_a, score_b, mvp_player_id, updated_at, rationale_json";
 
-/// The insert of both upserts, bound by [`bind_write`] as `?1`..`?8`; each
+/// The insert of both upserts, bound by [`bind_write`] as `?1`..`?9`; each
 /// appends its own Lock condition.
 const INSERT: &str = "INSERT INTO predictions \
-    (league_id, match_id, user_id, team_id, updated_at, rationale_json, score_a, score_b) \
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE NOT EXISTS ( \
+    (league_id, match_id, user_id, team_id, updated_at, rationale_json, score_a, score_b, \
+     mvp_player_id) \
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE NOT EXISTS ( \
       SELECT 1 FROM match_locks WHERE league_id = ?1 AND match_id = ?2 AND ";
 
 /// Every part is replaced: one written as `None` is cleared.
 const ON_CONFLICT: &str = "ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
     team_id = excluded.team_id, updated_at = excluded.updated_at, \
     rationale_json = excluded.rationale_json, \
-    score_a = excluded.score_a, score_b = excluded.score_b";
+    score_a = excluded.score_a, score_b = excluded.score_b, \
+    mvp_player_id = excluded.mvp_player_id";
 
 type RowQuery<'q> = sqlx::query::QueryAs<'q, Sqlite, Row, SqliteArguments>;
 
@@ -124,6 +134,7 @@ fn bind_write<'q>(
         )
         .bind(write.score.map(|s| s.team_a))
         .bind(write.score.map(|s| s.team_b))
+        .bind(write.mvp_player_id)
 }
 
 /// Every Prediction in the League. Only the server sees all of them: what a
