@@ -313,6 +313,7 @@ impl DecisionPolicy for HybridAnchored {
                 anchored_summary(dossier.market.is_some(), note)
             });
         Ok(Some(Prediction {
+            score: None,
             team_id: team.id,
             rationale: json!({
                 "p_win": p_win,

@@ -106,8 +106,7 @@ impl Sidecar {
             }
             match run.probability.input(game, run.now).await {
                 Ok(Some(input))
-                    if input.calibration == Calibration::Calibrated
-                        || run.cfg.allow_raw_anchor =>
+                    if input.calibration == Calibration::Calibrated || run.cfg.allow_raw_anchor =>
                 {
                     add(&input)
                 }
@@ -155,6 +154,7 @@ fn flipped(
     };
     let market_fav_a = run.view.market().ok().flatten().map(|m| m >= 0.5);
     Prediction {
+        score: None,
         team_id: to.id,
         rationale: json!({
             "summary": summary,

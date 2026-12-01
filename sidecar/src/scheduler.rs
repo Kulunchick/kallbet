@@ -85,7 +85,10 @@ impl Sidecar {
         }
     }
     /// A bot's forecaster for the Pick'em step, when it opted in (#74).
-    fn pickem_forecast(&self, bot: &BotProfile) -> Option<crate::adapters::pickem::PickemForecast<'_>> {
+    fn pickem_forecast(
+        &self,
+        bot: &BotProfile,
+    ) -> Option<crate::adapters::pickem::PickemForecast<'_>> {
         Some(crate::adapters::pickem::PickemForecast {
             forecaster: self.forecasters.get(&bot.bot_key)?,
             store: self.feature_store.as_ref(),
@@ -132,7 +135,13 @@ impl Sidecar {
         }
     }
     /// Scores `bot`'s forecasts whose Match has a result.
-    async fn score_forecasts(&self, bot: &BotProfile, token: &str, league: i64, now: Instant) -> Result<()> {
+    async fn score_forecasts(
+        &self,
+        bot: &BotProfile,
+        token: &str,
+        league: i64,
+        now: Instant,
+    ) -> Result<()> {
         if !self.forecasters.contains_key(&bot.bot_key) {
             return Ok(());
         }
@@ -412,7 +421,7 @@ impl Sidecar {
             .audit
             .begin(&bot.bot_key, league, &dossier, tier, now)
             .await?;
-        let prediction = match state {
+        let mut prediction = match state {
             Decision::Complete => return Ok(0),
             Decision::Submit(pick) => pick,
             Decision::Pending if criterion.is_some() => {
@@ -463,7 +472,14 @@ impl Sidecar {
                 self.audit.decide(run_id, pick.as_ref()).await?;
                 if let Criterion::Forecaster(forecaster, view, outcome) = criterion {
                     self.audit
-                        .record_forecast(&forecast_record(bot, forecaster, view, outcome, pick.as_ref(), now)?)
+                        .record_forecast(&forecast_record(
+                            bot,
+                            forecaster,
+                            view,
+                            outcome,
+                            pick.as_ref(),
+                            now,
+                        )?)
                         .await?;
                 }
                 let Some(pick) = pick else { return Ok(0) };
@@ -491,6 +507,7 @@ impl Sidecar {
                 }
             },
         };
+        complete_prediction(&dossier.game, &mut prediction);
         self.ports
             .platform
             .submit(token, league, id, &prediction)
@@ -522,9 +539,10 @@ impl Sidecar {
             .ports
             .policy
             .decide_unadjusted(bot, dossier, tier, error)?;
-        let Some(pick) = decided else {
+        let Some(mut pick) = decided else {
             return Ok(0);
         };
+        complete_prediction(&dossier.game, &mut pick);
         self.ports
             .platform
             .submit(token, league, dossier.game.id, &pick)
@@ -533,6 +551,31 @@ impl Sidecar {
             .submitted_unadjusted(run_id, now, &error.to_string(), &pick)
             .await?;
         Ok(1)
+    }
+}
+/// Add deterministic optional Prediction parts after the winner decision.
+fn complete_prediction(game: &Match, pick: &mut Prediction) {
+    let Some(p) = pick.rationale.get("p_win").and_then(|p| p.as_f64()) else {
+        return;
+    };
+    let p_a = if pick.team_id == game.team_a.id {
+        p
+    } else {
+        1.0 - p
+    };
+    let q = adapters::picks::score::map_probability(p_a, game.format);
+    let score = adapters::picks::score::distribution(q, game.format)
+        .into_iter()
+        .filter(|s| (s.team_a > s.team_b) == (pick.team_id == game.team_a.id))
+        .max_by(|a, b| a.probability.total_cmp(&b.probability));
+    pick.score = score.map(|s| crate::Score {
+        team_a: s.team_a,
+        team_b: s.team_b,
+    });
+    if let Some(score) = score {
+        pick.rationale["p_score"] = serde_json::json!(score.probability);
+    } else if let Some(rationale) = pick.rationale.as_object_mut() {
+        rationale.remove("p_score");
     }
 }
 /// The forecast log's row for what the forecaster decided one Match from.

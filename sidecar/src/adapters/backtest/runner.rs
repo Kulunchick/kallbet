@@ -456,6 +456,7 @@ impl Backtest {
                             bot: source.name().into(),
                             match_id: m.game.id,
                             prediction: Prediction {
+                                score: None,
                                 team_id: team,
                                 rationale: json!({"p_win": p_win, "override_market": false}),
                             },
@@ -645,7 +646,11 @@ impl Backtest {
         let stages = &self.archive.stages;
         let event = stages
             .iter()
-            .find(|s| s.matches.iter().any(|m| self.plan.direct.contains(&m.game.id)))?
+            .find(|s| {
+                s.matches
+                    .iter()
+                    .any(|m| self.plan.direct.contains(&m.game.id))
+            })?
             .event_id;
         let mut detail = report::MajorDetail::default();
         for stage in stages.iter().filter(|s| s.event_id == event) {

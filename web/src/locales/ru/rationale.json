@@ -2,5 +2,6 @@
   "aiMark": "ИИ",
   "toWin": "{{team}} победит",
   "preliminaryChip": "Предварительно · {{note}}",
-  "barLabel": "{{team}} {{percent}}%, {{opponent}} {{opponentPercent}}%"
+  "barLabel": "{{team}} {{percent}}%, {{opponent}} {{opponentPercent}}%",
+  "scoreChance": "??????????? ??????? ?????: {{percent}}%"
 }

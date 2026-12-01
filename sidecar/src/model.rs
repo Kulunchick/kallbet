@@ -62,5 +62,13 @@ impl Tier {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Prediction {
     pub team_id: i64,
+    #[serde(default)]
+    pub score: Option<Score>,
     pub rationale: Value,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Score {
+    pub team_a: u8,
+    pub team_b: u8,
 }
