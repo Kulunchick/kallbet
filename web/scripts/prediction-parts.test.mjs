@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  formatScore, mapsToWin, myPickSide, nextScore, partMark, sameScore, scoreChoices, scoreOptions,
+  formatScore, mapsToWin, mvpGroups, mvpPicker, mvpWarning, myPickSide, nextMvp, nextScore, partMark,
+  sameScore, scoreChoices, scoreOptions,
 } from "../src/pages/matches/parts.ts";
 
 const s = (team_a, team_b) => ({ team_a, team_b });
@@ -50,4 +51,42 @@ test("a part is marked only once decided", () => {
 
 test("a score prints in team order", () => {
   assert.equal(formatScore(s(1, 2)), "1:2");
+});
+
+const lineups = {
+  team_a: [{ id: 10, nickname: "a1" }, { id: 11, nickname: "a2" }],
+  team_b: [{ id: 20, nickname: "b1" }, { id: 21, nickname: "b2" }],
+};
+const mvpCard = (my_prediction, lineupsOrNull = lineups) => ({
+  team_a: { id: 1 }, team_b: { id: 2 }, my_prediction, lineups: lineupsOrNull,
+  my_mvp_player_id: null, my_mvp_left_lineup: false,
+});
+
+test("the MVP picker waits for a winner pick and for the lineups", () => {
+  assert.equal(mvpPicker(mvpCard(null)), "hidden");
+  assert.equal(mvpPicker(mvpCard(99)), "hidden");
+  assert.equal(mvpPicker(mvpCard(1, null)), "unavailable");
+  assert.equal(mvpPicker(mvpCard(1)), "open");
+  // Whichever team I picked to win, the players of both are offered.
+  assert.equal(mvpPicker(mvpCard(2)), "open");
+});
+
+test("the MVP choices are grouped by team, in the card's team order", () => {
+  assert.deepEqual(mvpGroups(lineups), [
+    { side: "team_a", players: lineups.team_a },
+    { side: "team_b", players: lineups.team_b },
+  ]);
+  assert.deepEqual(mvpGroups(null), []);
+});
+
+test("clicking my MVP Pick clears it, clicking another sets it", () => {
+  assert.equal(nextMvp(10, 10), null);
+  assert.equal(nextMvp(10, 20), 20);
+  assert.equal(nextMvp(null, 20), 20);
+});
+
+test("the warning shows only for a pick that left the lineup", () => {
+  assert.equal(mvpWarning({ my_mvp_player_id: 10, my_mvp_left_lineup: true }), true);
+  assert.equal(mvpWarning({ my_mvp_player_id: 10, my_mvp_left_lineup: false }), false);
+  assert.equal(mvpWarning({ my_mvp_player_id: null, my_mvp_left_lineup: true }), false);
 });

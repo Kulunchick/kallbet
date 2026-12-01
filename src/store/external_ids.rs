@@ -460,15 +460,17 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
 
     sqlx::query(
         "INSERT INTO predictions (league_id, match_id, user_id, team_id, updated_at, rationale_json, \
-           score_a, score_b) \
-         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json, score_a, score_b \
+           score_a, score_b, mvp_player_id) \
+         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json, score_a, score_b, \
+           mvp_player_id \
          FROM predictions WHERE match_id = ? \
          ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
            team_id = excluded.team_id, \
            updated_at = excluded.updated_at, \
            rationale_json = excluded.rationale_json, \
            score_a = excluded.score_a, \
-           score_b = excluded.score_b \
+           score_b = excluded.score_b, \
+           mvp_player_id = excluded.mvp_player_id \
          WHERE excluded.updated_at > predictions.updated_at",
     )
     .bind(to)

@@ -5,13 +5,14 @@
 //! Override (#13), is reflected the next time anyone looks.
 //!
 //! A Prediction has parts (#77): the winner pick, and optional parts that each
-//! have their own module with `validate` and `judge` (`exact_score`; #82 adds
-//! the MVP Pick). [`judge_prediction`] gives one [`Verdict`] per part; every
+//! have their own module with `validate` and `judge` (`exact_score`, `mvp_pick`).
+//! [`judge_prediction`] gives one [`Verdict`] per part; every
 //! correct part is one Point, times the Stage's Points multiplier.
 
 use chrono::{DateTime, Utc};
 
 use super::exact_score;
+use super::mvp_pick;
 use super::{Match, MatchId, MatchScore, MatchStatus, TeamId, UserId};
 
 /// What one Member's (possible) Prediction is worth on one Match.
@@ -51,12 +52,14 @@ pub struct Pick {
 pub struct Judgement {
     pub winner: Verdict,
     pub score: Option<Verdict>,
+    /// The MVP Pick (#82). Pending until the scoring ticket (#83).
+    pub mvp: Verdict,
 }
 
 impl Judgement {
     /// Points before the Stage's multiplier: one per correct part.
     pub fn points(&self) -> u32 {
-        self.winner.points() + self.score.map_or(0, Verdict::points)
+        self.winner.points() + self.score.map_or(0, Verdict::points) + self.mvp.points()
     }
 }
 
@@ -72,6 +75,7 @@ pub fn judge_prediction(
     Judgement {
         winner: judge(game, pick.map(|p| p.team)),
         score: exact_score::judge(game, finished_at, pick, now),
+        mvp: mvp_pick::judge(game),
     }
 }
 

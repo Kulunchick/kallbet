@@ -1,7 +1,7 @@
 // The optional parts of a Prediction on a Match card (spec #77): which choices a
 // card offers and how a decided part is marked. Pure, tested by
-// scripts/prediction-parts.test.mjs (`npm test`). #79 adds the Exact Score; the
-// MVP Pick (#82) adds its own choices and reuses `partMark`.
+// scripts/prediction-parts.test.mjs (`npm test`). #79 adds the Exact Score, #82
+// the MVP Pick; both reuse `partMark`.
 
 export type Format = "bo1" | "bo3" | "bo5";
 
@@ -42,7 +42,7 @@ type CardParts = {
 };
 
 /** The side of the card my picked team is on, if I picked one of its teams. */
-export function myPickSide(card: CardParts): "a" | "b" | null {
+export function myPickSide(card: Pick<CardParts, "team_a" | "team_b" | "my_prediction">): "a" | "b" | null {
   if (card.my_prediction === null) return null;
   if (card.team_a?.id === card.my_prediction) return "a";
   if (card.team_b?.id === card.my_prediction) return "b";
@@ -72,4 +72,48 @@ export function formatScore(score: Score): string {
 /** ✓ or ✗ for a decided part; nothing while pending, missing, Void or not offered. */
 export function partMark(result: PartResult | null | undefined): "correct" | "wrong" | null {
   return result === "correct" || result === "wrong" ? result : null;
+}
+
+/** A player of an announced lineup (HLTV player id). */
+export type LineupPlayer = { id: number; nickname: string };
+
+/** The ten players of a Match's announced lineups, per side of the card. */
+export type Lineups = { team_a: LineupPlayer[]; team_b: LineupPlayer[] };
+
+/** One team's players in the MVP picker. */
+export type MvpGroup = { side: "team_a" | "team_b"; players: LineupPlayer[] };
+
+type CardMvp = {
+  team_a: { id: number } | null;
+  team_b: { id: number } | null;
+  my_prediction: number | null;
+  lineups: Lineups | null;
+  my_mvp_player_id: number | null;
+  my_mvp_left_lineup: boolean;
+};
+
+/**
+ * What the MVP picker of an open card shows: nothing before a winner pick (the
+ * Prediction is written with it), a disabled picker with a note while the
+ * lineups are unknown, else the ten players.
+ */
+export function mvpPicker(card: CardMvp): "hidden" | "unavailable" | "open" {
+  if (myPickSide(card) === null) return "hidden";
+  return card.lineups === null ? "unavailable" : "open";
+}
+
+/** The players to choose from, grouped by team: either team's, whichever I picked to win. */
+export function mvpGroups(lineups: Lineups | null): MvpGroup[] {
+  if (lineups === null) return [];
+  return (["team_a", "team_b"] as const).map((side) => ({ side, players: lineups[side] }));
+}
+
+/** The MVP Pick after a click on a player: clicking my current pick clears it. */
+export function nextMvp(current: number | null, clicked: number): number | null {
+  return current === clicked ? null : clicked;
+}
+
+/** The warning of an open card: my MVP Pick is no longer in the announced lineup. */
+export function mvpWarning(card: Pick<CardMvp, "my_mvp_player_id" | "my_mvp_left_lineup">): boolean {
+  return card.my_mvp_player_id !== null && card.my_mvp_left_lineup;
 }

@@ -32,6 +32,7 @@ fn write(team: TeamId) -> predictions::PredictionWrite<'static> {
     predictions::PredictionWrite {
         team,
         score: None,
+        mvp_player_id: None,
         rationale: None,
     }
 }
