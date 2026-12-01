@@ -521,6 +521,7 @@ mod tests {
             .map(|game| scoring::ScoredMatch {
                 game,
                 finished_at: None,
+                stats: &[],
                 playoffs: false,
                 points: 1,
             })
@@ -538,7 +539,11 @@ mod tests {
                             _ => Some(TeamId(10)),
                         }
                     };
-                    team.map(|team| scoring::Pick { team, score: None })
+                    team.map(|team| scoring::Pick {
+                        team,
+                        score: None,
+                        mvp_player_id: None,
+                    })
                 });
             let bot = board.iter().find(|r| r.user_id == UserId(0)).unwrap();
             assert_eq!(

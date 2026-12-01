@@ -13,6 +13,7 @@ export type LeaderboardRow = {
   percent_correct: number | null;
   /** Correct Exact Scores (#79). */
   exact_scores: number;
+  mvps: number;
 };
 
 export type Leaderboard = { rows: LeaderboardRow[] };

@@ -188,7 +188,11 @@ mod tests {
     }
 
     fn pick(team: TeamId, s: Option<MatchScore>) -> Pick {
-        Pick { team, score: s }
+        Pick {
+            team,
+            score: s,
+            mvp_player_id: None,
+        }
     }
 
     fn at(hours: i64) -> DateTime<Utc> {

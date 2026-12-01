@@ -72,6 +72,7 @@ impl Prediction {
         Pick {
             team: self.team_id,
             score: self.score,
+            mvp_player_id: self.mvp_player_id,
         }
     }
 }

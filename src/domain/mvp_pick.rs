@@ -1,4 +1,4 @@
-//! MVP Pick (pure, #82): the optional bet of a Prediction on the Match MVP.
+//! MVP Pick (pure): the optional choice of the Match MVP in a Prediction.
 //!
 //! Like `exact_score`, one module per optional part: it says when the part
 //! may be made ([`validate`]) and how it scores ([`judge`]). The pick is one
@@ -6,12 +6,30 @@
 //! whichever team the Member picked to win. It is kept when the player later
 //! leaves the lineup ([`left_lineup`] raises the card's warning); only a new
 //! write replaces it.
-//!
-//! No Points yet: [`judge`] leaves every MVP Pick `Pending` (or `Void` on a
-//! Void Match) until the scoring ticket (#83).
 
-use super::Match;
+use chrono::{DateTime, Duration, Utc};
+
 use super::scoring::Verdict;
+use super::{Match, MatchStatus};
+
+pub const STATS_WINDOW: Duration = Duration::hours(24);
+
+#[derive(Debug)]
+pub struct PlayerStats {
+    pub id: i64,
+    pub nickname: String,
+    pub rating: f64,
+    pub maps_played: i64,
+}
+
+/// Ratings come directly from HLTV's displayed series totals.
+pub fn top_rating(stats: &[PlayerStats]) -> Option<f64> {
+    stats
+        .iter()
+        .filter(|p| p.maps_played > 0)
+        .map(|p| p.rating)
+        .reduce(f64::max)
+}
 
 /// Why an MVP Pick cannot be part of a Prediction. Each is a 422 code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,13 +66,31 @@ pub fn left_lineup(lineup: Option<&[i64]>, player: i64) -> bool {
     !lineup.is_some_and(|ids| ids.contains(&player))
 }
 
-/// How an MVP Pick scores on `game`. Until #83 the MVP is never decided: a
-/// Void Match is `Void`, everything else `Pending`.
-pub fn judge(game: &Match) -> Verdict {
+/// Judge an MVP Pick against the series totals, when available.
+pub fn judge(
+    game: &Match,
+    finished_at: Option<DateTime<Utc>>,
+    stats: &[PlayerStats],
+    picked: Option<i64>,
+    now: DateTime<Utc>,
+) -> Verdict {
     if game.is_void() {
-        Verdict::Void
-    } else {
-        Verdict::Pending
+        return Verdict::Void;
+    }
+    if game.status != MatchStatus::Finished {
+        return Verdict::Pending;
+    }
+    let Some(picked) = picked else {
+        return Verdict::Missing;
+    };
+    match top_rating(stats) {
+        Some(best) => match stats.iter().find(|p| p.id == picked && p.maps_played > 0) {
+            Some(player) if player.rating == best => Verdict::Correct,
+            Some(_) => Verdict::Wrong,
+            None => Verdict::Void,
+        },
+        None if finished_at.is_some_and(|at| now >= at + STATS_WINDOW) => Verdict::Void,
+        None => Verdict::Pending,
     }
 }
 
@@ -109,13 +145,28 @@ mod tests {
     }
 
     #[test]
-    fn the_verdict_stays_pending_until_scoring_arrives() {
-        assert_eq!(judge(&game(MatchStatus::Upcoming, None)), Verdict::Pending);
+    fn a_player_with_no_maps_is_void() {
+        let game = game(MatchStatus::Finished, Some(TeamId(10)));
+        let stats = [
+            PlayerStats {
+                id: 1,
+                nickname: "Sub".into(),
+                rating: 1.50,
+                maps_played: 0,
+            },
+            PlayerStats {
+                id: 2,
+                nickname: "Starter".into(),
+                rating: 1.25,
+                maps_played: 2,
+            },
+        ];
+        let now = DateTime::UNIX_EPOCH;
+        assert_eq!(judge(&game, Some(now), &stats, Some(1), now), Verdict::Void);
         assert_eq!(
-            judge(&game(MatchStatus::Finished, Some(TeamId(10)))),
-            Verdict::Pending
+            judge(&game, Some(now), &stats, Some(2), now),
+            Verdict::Correct
         );
-        assert_eq!(judge(&game(MatchStatus::Cancelled, None)), Verdict::Void);
-        assert_eq!(judge(&game(MatchStatus::Finished, None)), Verdict::Void);
+        assert_eq!(judge(&game, Some(now), &stats, None, now), Verdict::Missing);
     }
 }
