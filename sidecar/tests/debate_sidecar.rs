@@ -80,6 +80,18 @@ async fn an_early_draft_then_the_debate_before_hard_lock_overturns_a_close_favou
 
     // Alice predicts and her edit window passes: an early Reveal, three hours ahead.
     l.human_reveals().await;
+    // Alice sees the bot's winner pick now, its Exact Score only from Hard
+    // Lock on (ADR-0006).
+    let shown = l.card().await["predictions"]["revealed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["is_bot"] == true)
+        .unwrap()
+        .clone();
+    assert_eq!(shown["team_id"], vitality);
+    assert_eq!(shown["score"], Value::Null, "{shown}");
+    assert!(shown["rationale"]["p_score"].is_null(), "{shown}");
     let draft = l.bot_pick().await;
     assert_eq!(draft["team_id"], vitality);
     assert_eq!(draft["score"], json!({"team_a": 2, "team_b": 0}));
@@ -472,9 +484,13 @@ async fn a_configured_hybrid_bot_debates_through_its_providers() {
         }]
     });
     std::fs::write(&path, config.to_string()).unwrap();
-    let mut sidecar = Sidecar::from_config(Config::load(&path).unwrap(), TEST_BOT_SECRET.into(), h.clock())
-        .await
-        .unwrap();
+    let mut sidecar = Sidecar::from_config(
+        Config::load(&path).unwrap(),
+        TEST_BOT_SECRET.into(),
+        h.clock(),
+    )
+    .await
+    .unwrap();
     sidecar.ports.odds = h.scripts.clone();
 
     assert_eq!(sidecar.tick().await.unwrap(), 1);

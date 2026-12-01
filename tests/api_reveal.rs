@@ -205,9 +205,10 @@ async fn only_the_final_voter_can_edit_until_the_original_window_expires() {
             pairs(&[("alice", NAVI), ("bob", FAZE), ("carol", FAZE)])
         );
     }
-    // Nobody may change their Prediction after seeing the others.
-    for client in [&s.alice, &s.bob, &s.carol] {
-        let res = s.try_predict(client, NAVI_FAZE, FAZE).await;
+    // Nobody may change their winner pick after seeing the others (only
+    // their optional parts, until Hard Lock: ADR-0006).
+    for (client, other_team) in [(&s.alice, FAZE), (&s.bob, NAVI), (&s.carol, NAVI)] {
+        let res = s.try_predict(client, NAVI_FAZE, other_team).await;
         assert_eq!(res.status, StatusCode::CONFLICT);
         assert_eq!(res.error_code(), "match_locked");
     }

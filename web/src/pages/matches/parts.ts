@@ -117,3 +117,42 @@ export function nextMvp(current: number | null, clicked: number): number | null 
 export function mvpWarning(card: Pick<CardMvp, "my_mvp_player_id" | "my_mvp_left_lineup">): boolean {
   return card.my_mvp_player_id !== null && card.my_mvp_left_lineup;
 }
+
+/** What `partsWindow` reads of a card: its state, teams, my winner pick and the viewer's Lock. */
+type CardWindow = {
+  status: string;
+  team_a: { id: number } | null;
+  team_b: { id: number } | null;
+  my_prediction: number | null;
+  lock: {
+    locked: boolean;
+    locks_at: string | null;
+    can_predict: boolean;
+    hard_locks_at: string | null;
+    can_edit_parts: boolean;
+  };
+};
+
+/**
+ * When the optional parts (Exact Score, MVP Pick) of my Prediction can be
+ * edited on a card (ADR-0006):
+ * - `with_winner`: the Match is open, the parts go with the winner buttons;
+ * - `after_lock`: the humans' Lock has passed (early Reveal or the end of the
+ *   final edit window) but not the Hard Lock, and I have a winner pick: the
+ *   winner buttons are locked, the parts stay editable;
+ * - `closed`: neither (no pick, Hard Lock, live, finished, teams unknown).
+ * `now` hides a deadline the page has passed before the server stamped it.
+ */
+export function partsWindow(card: CardWindow, now: number): "with_winner" | "after_lock" | "closed" {
+  if (card.status !== "upcoming" || card.team_a === null || card.team_b === null) return "closed";
+  const before = (iso: string | null) => iso === null || Date.parse(iso) > now;
+  const { lock } = card;
+  if (lock.can_predict && !lock.locked && before(lock.locks_at)) return "with_winner";
+  if (lock.can_edit_parts && card.my_prediction !== null && before(lock.hard_locks_at)) return "after_lock";
+  return "closed";
+}
+
+/** Whether a card must say that other Members' Exact Scores and MVP Picks are hidden until Hard Lock. */
+export function othersPartsHidden(revealed: { parts_hidden?: boolean }[] | null): boolean {
+  return revealed !== null && revealed.some((pick) => pick.parts_hidden === true);
+}

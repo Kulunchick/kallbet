@@ -321,8 +321,20 @@ async fn a_rationale_accepts_the_bounds_and_a_single_language() {
     s.app.clock.advance(Duration::minutes(5));
 
     let card = s.card(&s.bob).await;
-    assert_eq!(pick_of(&card, "Oracle").unwrap()["rationale"], minimal);
+    // The numbers about the optional parts show only from Hard Lock on
+    // (ADR-0006); the rest of the Rationale with the early Reveal.
+    let mut early = minimal.clone();
+    early.as_object_mut().unwrap().remove("p_score");
+    early.as_object_mut().unwrap().remove("mvp_form");
+    assert_eq!(pick_of(&card, "Oracle").unwrap()["rationale"], early);
     assert_eq!(pick_of(&card, "alice").unwrap()["rationale"]["p_win"], 0.0);
+    s.minutes_before_start(15);
+    let card = s.card(&s.bob).await;
+    assert_eq!(pick_of(&card, "Oracle").unwrap()["rationale"], minimal);
+    assert_eq!(
+        pick_of(&card, "alice").unwrap()["rationale"]["mvp_form"],
+        0.0
+    );
 }
 
 #[tokio::test]

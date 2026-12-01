@@ -12,6 +12,8 @@
 //! the caller's own in `my_<part>` and `my_<part>_result`, other Members' in
 //! the revealed Prediction as `<part>` and `<part>_result`, built only in
 //! [`predictions_view`]. A part a Match does not offer has a `null` result.
+//! Other Members' parts stay hidden until the Match's Hard Lock, even after
+//! the humans' early Reveal (ADR-0006: a human may change them until then).
 //!
 //! A Bot User is shown another view of the same Match (ADR-0003's
 //! amendment): to it the Match is open until Hard Lock, and until then it is
@@ -134,6 +136,13 @@ pub struct LockView {
     pub locked: bool,
     pub edit_window: bool,
     pub can_predict: bool,
+    /// When the Match Hard Locks (or did): the end of the optional parts'
+    /// window (ADR-0006); `null` without a Scheduled Start.
+    pub hard_locks_at: Option<DateTime<Utc>>,
+    /// The viewer may set, change or clear the Exact Score and the MVP Pick
+    /// of their Prediction now: while they can predict, and for a human with
+    /// a winner pick also after the humans' Lock until the Hard Lock.
+    pub can_edit_parts: bool,
 }
 
 impl LockView {
@@ -141,12 +150,21 @@ impl LockView {
     /// during the final edit window only its owner can predict.
     fn of_human(matches: &LeagueMatches, game: MatchId, outcome: &Outcome, viewer: UserId) -> Self {
         let window = matches.edit_windows.get(&game);
+        let can_predict = !outcome.is_locked() && window.is_none_or(|(owner, _)| *owner == viewer);
+        // ADR-0006: after the humans' Lock the parts of a counted Prediction
+        // stay open until the Hard Lock.
+        let late_parts = outcome.is_locked()
+            && !outcome.is_hard_locked()
+            && outcome.eligible.contains(&viewer)
+            && matches.prediction_of(game, viewer).is_some();
         LockView {
             locks_at: outcome.lock_time,
             locked_at: outcome.stamps.locked_at,
             locked: outcome.is_locked(),
-            can_predict: !outcome.is_locked() && window.is_none_or(|(owner, _)| *owner == viewer),
+            can_predict,
             edit_window: !outcome.is_locked() && window.is_some(),
+            hard_locks_at: outcome.hard_lock_time,
+            can_edit_parts: can_predict || late_parts,
         }
     }
 
@@ -158,6 +176,8 @@ impl LockView {
             locked: outcome.is_hard_locked(),
             can_predict: !outcome.is_hard_locked(),
             edit_window: false,
+            hard_locks_at: outcome.hard_lock_time,
+            can_edit_parts: !outcome.is_hard_locked(),
         }
     }
 }
@@ -188,8 +208,13 @@ pub struct RevealedPrediction {
     /// A Bot User's Prediction before Hard Lock: it may still change.
     pub preliminary: bool,
     /// #23: the Prediction's Rationale, if it has one. Shown only here, with
-    /// the revealed Prediction, so it is hidden exactly as the pick is.
+    /// the revealed Prediction, so it is hidden exactly as the pick is; while
+    /// `parts_hidden`, without `p_score` and `mvp_form`.
     pub rationale: Option<Rationale>,
+    /// ADR-0006: another Member's optional parts before Hard Lock. They may
+    /// still change, so `score`, `mvp_*` and their results are `null` and the
+    /// Rationale has no `p_score` / `mvp_form`. Never set on the viewer's own.
+    pub parts_hidden: bool,
     /// #79: the Exact Score, as the Match's sides show it; `null` without one.
     pub score: Option<MatchScore>,
     /// How the Exact Score scored (`pending` until decided); `null` on a
@@ -199,8 +224,8 @@ pub struct RevealedPrediction {
     pub mvp_player_id: Option<i64>,
     /// The picked player's nickname (known even after he left the lineup).
     pub mvp_nickname: Option<String>,
-    /// How the MVP Pick scored.
-    pub mvp_result: Verdict,
+    /// How the MVP Pick scored; `null` while `parts_hidden`.
+    pub mvp_result: Option<Verdict>,
 }
 
 /// A Prediction's Exact Score as `game`'s current sides show it.
@@ -211,7 +236,9 @@ fn score_of(game: &SourcedMatch, prediction: &Prediction) -> Option<MatchScore> 
 }
 
 /// What `viewer` may see of the Predictions of a Match. A Bot User is shown
-/// the revealed ones only from Hard Lock on (`blind` until then).
+/// the revealed ones only from Hard Lock on (`blind` until then). Another
+/// Member's optional parts are shown only from Hard Lock on (`parts_hidden`,
+/// ADR-0006): a human may still change them after the early Reveal.
 fn predictions_view(
     matches: &LeagueMatches,
     game: &SourcedMatch,
@@ -230,6 +257,8 @@ fn predictions_view(
             .filter_map(|p| {
                 let member = matches.profiles.iter().find(|m| m.user_id == p.user_id)?;
                 let judgement = matches.judge(game, p.user_id);
+                let parts_hidden = p.user_id != viewer.id && !outcome.is_hard_locked();
+                let mvp_player_id = p.mvp_player_id.filter(|_| !parts_hidden);
                 Some(RevealedPrediction {
                     user_id: p.user_id,
                     nickname: member.nickname.clone(),
@@ -237,12 +266,19 @@ fn predictions_view(
                     team_id: p.team_id,
                     is_bot: member.is_bot,
                     preliminary: member.is_bot && !outcome.is_hard_locked(),
-                    rationale: p.rationale.clone(),
-                    score: score_of(game, p),
-                    score_result: judgement.score,
-                    mvp_player_id: p.mvp_player_id,
-                    mvp_nickname: p.mvp_player_id.and_then(|id| nicknames.get(&id).cloned()),
-                    mvp_result: judgement.mvp,
+                    rationale: p.rationale.clone().map(|mut rationale| {
+                        if parts_hidden {
+                            rationale.p_score = None;
+                            rationale.mvp_form = None;
+                        }
+                        rationale
+                    }),
+                    parts_hidden,
+                    score: score_of(game, p).filter(|_| !parts_hidden),
+                    score_result: judgement.score.filter(|_| !parts_hidden),
+                    mvp_player_id,
+                    mvp_nickname: mvp_player_id.and_then(|id| nicknames.get(&id).cloned()),
+                    mvp_result: (!parts_hidden).then_some(judgement.mvp),
                 })
             })
             .collect()
