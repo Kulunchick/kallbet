@@ -81,7 +81,8 @@ impl Prediction {
 /// The Prediction is replaced as a whole, so a part left `None` is cleared.
 ///
 /// Adding a part: a field here, its columns in [`COLUMNS`],
-/// [`INSERT`] and [`ON_CONFLICT`], and its binds in [`bind_write`].
+/// [`INSERT`], [`ON_CONFLICT`] and the `SET` of [`update_parts`], and its
+/// binds in [`bind_write`].
 #[derive(Debug, Clone, Copy)]
 pub struct PredictionWrite<'a> {
     pub team: TeamId,
@@ -98,7 +99,7 @@ const COLUMNS: &str =
     "match_id, user_id, team_id, score_a, score_b, mvp_player_id, updated_at, rationale_json";
 
 /// The insert of both upserts, bound by [`bind_write`] as `?1`..`?9`; each
-/// appends its own Lock condition.
+/// appends its own Lock condition. [`update_parts`] uses the same binds.
 const INSERT: &str = "INSERT INTO predictions \
     (league_id, match_id, user_id, team_id, updated_at, rationale_json, score_a, score_b, \
      mvp_player_id) \
@@ -207,6 +208,45 @@ pub async fn upsert_for_bot<'e>(
     now: DateTime<Utc>,
 ) -> Result<Option<Prediction>, sqlx::Error> {
     let sql = format!("{INSERT} hard_locked_at IS NOT NULL) {ON_CONFLICT} RETURNING {COLUMNS}");
+    let row = bind_write(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)),
+        league,
+        game,
+        user,
+        write,
+        now,
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Prediction::from))
+}
+
+/// Changes the optional parts (and the Rationale) of a human Member's stored
+/// Prediction after the humans' Lock, keeping its winner pick (ADR-0006).
+/// Nothing is written, and `None` is returned, unless the Member has a
+/// stored Prediction whose winner is `write.team` and the Match has no stored
+/// Hard Lock in the League.
+///
+/// It only updates the existing row: it never creates a Prediction, never
+/// changes the winner pick, and touches no Lock or Reveal stamp and no final
+/// edit window. As for [`upsert`], the conditions are part of the write (one
+/// statement), and the caller evaluates the League at `now` first.
+pub async fn update_parts<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    league: LeagueId,
+    game: MatchId,
+    user: UserId,
+    write: &PredictionWrite<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Prediction>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE predictions SET updated_at = ?5, rationale_json = ?6, \
+           score_a = ?7, score_b = ?8, mvp_player_id = ?9 \
+         WHERE league_id = ?1 AND match_id = ?2 AND user_id = ?3 AND team_id = ?4 \
+           AND NOT EXISTS (SELECT 1 FROM match_locks \
+             WHERE league_id = ?1 AND match_id = ?2 AND hard_locked_at IS NOT NULL) \
+         RETURNING {COLUMNS}"
+    );
     let row = bind_write(
         sqlx::query_as(sqlx::AssertSqlSafe(sql)),
         league,

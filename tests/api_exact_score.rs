@@ -1,9 +1,10 @@
 //! Seam 1: the Exact Score part of a Prediction (spec #77, ticket #79).
 //!
 //! After picking the winner of a Bo3 or Bo5 Match a Member may add the series
-//! map score in that team's favour. It is replaced with the Prediction, Locks
-//! with it, does not hold up the early Reveal, is hidden like the pick, and
-//! once the Match is decided earns one more Point when right.
+//! map score in that team's favour. It is replaced with the Prediction, does
+//! not hold up the early Reveal, stays open and hidden until the Hard Lock
+//! (ADR-0006; see tests/api_parts_until_hard_lock.rs), and once the Match is
+//! decided earns one more Point when right.
 
 use std::sync::Arc;
 
@@ -304,11 +305,13 @@ async fn a_bot_user_changes_its_exact_score_until_hard_lock() {
     s.predict(&s.bob, NAVI_FAZE, json!({ "team_id": FAZE }))
         .await;
     s.app.clock.advance(Duration::minutes(5));
+    // alice may no longer change her winner pick (her score she may, until
+    // Hard Lock: ADR-0006, tests/api_parts_until_hard_lock.rs).
     let res = s
         .try_predict(
             &s.alice,
             NAVI_FAZE,
-            json!({ "team_id": NAVI, "score": score(2, 0) }),
+            json!({ "team_id": FAZE, "score": score(0, 2) }),
         )
         .await;
     assert_eq!(res.error_code(), "match_locked");
@@ -320,10 +323,12 @@ async fn a_bot_user_changes_its_exact_score_until_hard_lock() {
         json!({ "team_id": NAVI, "score": score(2, 0) }),
     )
     .await;
+    assert_eq!(s.card(&s.oracle, NAVI_FAZE).await["my_score"], score(2, 0));
+    // The humans see the Bot User's score only from Hard Lock on.
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(
         pick_of(&card, "Oracle").unwrap()["score"],
-        score(2, 0),
+        Value::Null,
         "{card}"
     );
 
@@ -417,13 +422,18 @@ async fn the_early_reveal_does_not_wait_for_exact_scores() {
 
     let card = s.card(&s.bob, NAVI_FAZE).await;
     assert!(card["lock"]["locked"].as_bool().unwrap(), "{card}");
+    // ADR-0006: alice's score stays hidden from bob until Hard Lock.
+    assert_eq!(pick_of(&card, "alice").unwrap()["score"], Value::Null);
+    assert_eq!(pick_of(&card, "alice").unwrap()["parts_hidden"], true);
+    assert_eq!(pick_of(&card, "bob").unwrap()["score"], Value::Null);
+    s.minutes_before_start(15);
+    let card = s.card(&s.bob, NAVI_FAZE).await;
     assert_eq!(
         pick_of(&card, "alice").unwrap()["score"],
         score(2, 1),
         "{card}"
     );
     assert_eq!(pick_of(&card, "alice").unwrap()["score_result"], "pending");
-    assert_eq!(pick_of(&card, "bob").unwrap()["score"], Value::Null);
 }
 
 #[tokio::test]
@@ -450,9 +460,11 @@ async fn exact_scores_stay_hidden_until_reveal_and_from_a_bot_user_until_hard_lo
     )
     .await;
     s.app.clock.advance(Duration::minutes(5));
-    // The humans see each other's; the Bot User, until its Hard Lock, none.
+    // Until Hard Lock nobody sees another Member's score (ADR-0006): bob
+    // only his own, the Bot User none.
     let card = s.card(&s.bob, NAVI_FAZE).await;
-    assert_eq!(pick_of(&card, "alice").unwrap()["score"], score(2, 1));
+    assert_eq!(pick_of(&card, "alice").unwrap()["score"], Value::Null);
+    assert_eq!(pick_of(&card, "bob").unwrap()["score"], score(0, 2));
     for minutes in [60, 16] {
         s.minutes_before_start(minutes);
         let body = matches_text(&s.oracle, s.league).await;
@@ -461,6 +473,8 @@ async fn exact_scores_stay_hidden_until_reveal_and_from_a_bot_user_until_hard_lo
             "leaked to a Bot User: {body}"
         );
     }
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(pick_of(&card, "bob").unwrap()["score"], Value::Null);
     s.minutes_before_start(15);
     let card = s.card(&s.oracle, NAVI_FAZE).await;
     assert_eq!(

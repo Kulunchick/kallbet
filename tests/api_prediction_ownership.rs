@@ -2,7 +2,8 @@
 //! Prediction, not a League Admin and not the creator (user story 79, #12),
 //! and not a Bot User's Bearer token (spec #21, #22). That holds for every
 //! part of a Prediction: the optional Exact Score and MVP Pick too (spec #77,
-//! #79, #82).
+//! #79, #82), also on the path that changes them after the humans' Lock
+//! (ADR-0006).
 
 use axum::http::StatusCode;
 use chrono::Duration;
@@ -187,6 +188,124 @@ async fn neither_an_admin_nor_the_creator_can_predict_for_another_member() {
     assert_eq!(my_prediction(&dave, league).await, Value::Null);
     assert_eq!(my_score(&dave, league).await, Value::Null);
     assert_eq!(my_mvp(&dave, league).await, Value::Null);
+}
+
+/// ADR-0006: after the humans' early Reveal a Member may still change the
+/// optional parts of a Prediction until Hard Lock. That late path, too,
+/// writes only the caller's own: naming another Member (whose winner pick the
+/// body repeats) changes nothing of theirs, and nobody can create a
+/// Prediction for a Member who has none.
+#[tokio::test]
+async fn after_the_early_reveal_nobody_changes_another_members_parts() {
+    let app = TestApp::new().await;
+    let now = app.clock.now();
+    app.source.put_event(
+        EventSnapshotBuilder::new(EVENT, "Test Major")
+            .stage(StageKind::Swiss, "Stage 1")
+            .swiss_match(
+                NAVI_FAZE,
+                (1, 0, 0),
+                "NAVI",
+                "FaZe",
+                now + Duration::hours(2),
+            )
+            .build(now),
+    );
+    announce_lineups(&app);
+    let creator = app.user("alice").await; // picks FaZe
+    let admin = app.user("bob").await; // picks FaZe
+    let carol = app.user("carol").await; // picks NAVI 2-1, MVP 10
+    let oracle = app.bot("oracle", "Oracle").await;
+    let res = creator
+        .post(
+            "/api/leagues",
+            &json!({ "event_id": EVENT, "name": "Friends" }),
+        )
+        .await;
+    let league = res.json()["id"].as_i64().unwrap();
+    let token = res.json()["invite_token"].as_str().unwrap().to_string();
+    for c in [&admin, &carol, &oracle] {
+        c.post_empty(&format!("/api/invites/{token}/join")).await;
+    }
+    let admin_id = user_id(&admin).await;
+    let res = creator
+        .put(
+            &format!("/api/leagues/{league}/members/{admin_id}/role"),
+            &json!({ "role": "admin" }),
+        )
+        .await;
+    assert!(res.status.is_success(), "{}", res.text());
+    poller::tick(&app.state).await;
+    let base = format!("/api/leagues/{league}/matches/{NAVI_FAZE}/prediction");
+    for (client, body) in [
+        (&creator, json!({ "team_id": FAZE })),
+        (&admin, json!({ "team_id": FAZE })),
+        (
+            &carol,
+            json!({ "team_id": NAVI, "score": navi_2_1(), "mvp_player_id": 10 }),
+        ),
+    ] {
+        let res = client.put(&base, &body).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    }
+    // The final edit window runs out: the humans' early Reveal.
+    app.clock.advance(Duration::minutes(5));
+    assert_eq!(my_card(&carol, league).await["lock"]["locked"], true);
+    // dave joins after the Reveal and has no Prediction.
+    let dave = app.user("dave").await;
+    dave.post_empty(&format!("/api/invites/{token}/join")).await;
+    let (carol_id, dave_id) = (user_id(&carol).await, user_id(&dave).await);
+    let oracle_id = user_id(&oracle).await;
+
+    for writer in [&creator, &admin] {
+        for target in [carol_id, dave_id, oracle_id] {
+            // Carol's winner pick in the body is not the writer's: refused,
+            // and nothing of carol's changes.
+            for body in [
+                json!({ "team_id": NAVI, "score": navi_2_1(), "user_id": target }),
+                json!({ "team_id": NAVI, "mvp_player_id": 11, "user": target }),
+            ] {
+                let res = writer.put(&base, &body).await;
+                assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text());
+                assert_eq!(res.error_code(), "match_locked");
+            }
+            // The writer's own winner pick: only the writer's parts change.
+            for body in [
+                json!({ "team_id": FAZE, "score": faze_2_0(), "user_id": target }),
+                json!({ "team_id": FAZE, "mvp_player_id": 20, "member_id": target }),
+            ] {
+                let res = writer.put(&base, &body).await;
+                assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+                assert_ne!(res.json()["user_id"], target);
+            }
+            let res = writer
+                .put(
+                    &format!("{base}?user_id={target}"),
+                    &json!({ "team_id": FAZE, "score": faze_2_0(), "mvp_player_id": 21 }),
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+            assert_ne!(res.json()["user_id"], target);
+        }
+    }
+    // A Bot User naming carol writes its own Prediction only.
+    let res = oracle
+        .put(
+            &base,
+            &json!({ "team_id": FAZE, "score": faze_2_0(), "mvp_player_id": 20, "user_id": carol_id }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(res.json()["user_id"], oracle_id);
+
+    assert_eq!(my_prediction(&carol, league).await, NAVI);
+    assert_eq!(my_score(&carol, league).await, navi_2_1());
+    assert_eq!(my_mvp(&carol, league).await, 10);
+    assert_eq!(my_prediction(&dave, league).await, Value::Null);
+    assert_eq!(my_score(&dave, league).await, Value::Null);
+    assert_eq!(my_mvp(&dave, league).await, Value::Null);
+    assert_eq!(my_score(&creator, league).await, faze_2_0());
+    assert_eq!(my_mvp(&creator, league).await, 21);
 }
 
 /// Spec #21, ticket #22: a Bot User's Bearer token writes only that Bot

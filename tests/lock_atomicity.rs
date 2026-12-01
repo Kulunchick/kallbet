@@ -378,3 +378,87 @@ async fn a_bot_users_write_after_the_poller_stamped_hard_lock_does_not_land() {
     assert_eq!(Setup::revealed_team(&card, oracle_id), Some(FAZE));
     assert_eq!(Setup::revealed_team(&card, alice), Some(NAVI));
 }
+
+/// ADR-0006: a human's write of the optional parts after the humans' Lock is
+/// conditional in the store write too: on the stored winner pick being the
+/// one sent and on no stored Hard Lock, so a Hard Lock stamped between its
+/// check and its write wins, and it never creates a Prediction.
+#[tokio::test]
+async fn a_late_parts_write_after_the_poller_stamped_hard_lock_does_not_land() {
+    let s = setup().await;
+    s.predict(&s.alice, NAVI).await;
+    s.predict(&s.bob, FAZE).await;
+    s.app.clock.advance(Duration::minutes(5));
+    assert!(s.card(&s.bob).await["lock"]["locked"].as_bool().unwrap());
+    let alice = s.user_id(&s.alice).await;
+    let late = |team: i64, a: u8, b: u8| predictions::PredictionWrite {
+        team: TeamId(team),
+        score: Some(kallbet::domain::MatchScore {
+            team_a: a,
+            team_b: b,
+        }),
+        mvp_player_id: None,
+        rationale: None,
+    };
+
+    // The same winner, before the Hard Lock: it lands.
+    let written = predictions::update_parts(
+        &s.app.state.db,
+        LeagueId(s.league),
+        MatchId(NAVI_FAZE),
+        alice,
+        &late(NAVI, 2, 1),
+        s.app.clock.now(),
+    )
+    .await;
+    assert!(written.unwrap().is_some());
+    // Another winner: nothing is written.
+    let written = predictions::update_parts(
+        &s.app.state.db,
+        LeagueId(s.league),
+        MatchId(NAVI_FAZE),
+        alice,
+        &late(FAZE, 0, 2),
+        s.app.clock.now(),
+    )
+    .await;
+    assert_eq!(written.unwrap(), None, "the winner pick stays Locked");
+    // No stored Prediction: nothing is created.
+    let carol = s.app.user("carol").await;
+    let carol_id = s.user_id(&carol).await;
+    let written = predictions::update_parts(
+        &s.app.state.db,
+        LeagueId(s.league),
+        MatchId(NAVI_FAZE),
+        carol_id,
+        &late(NAVI, 2, 0),
+        s.app.clock.now(),
+    )
+    .await;
+    assert_eq!(written.unwrap(), None, "no Prediction to change");
+
+    // alice checks 16 minutes before the start (open) ...
+    s.app.clock.set(s.start - Duration::minutes(16));
+    let checked_at = s.app.clock.now();
+    // ... the poller stamps the Hard Lock a minute later ...
+    s.app.clock.advance(Duration::minutes(1));
+    poller::tick(&s.app.state).await;
+    // ... then her write runs.
+    let written = predictions::update_parts(
+        &s.app.state.db,
+        LeagueId(s.league),
+        MatchId(NAVI_FAZE),
+        alice,
+        &late(NAVI, 2, 0),
+        checked_at,
+    )
+    .await;
+    assert_eq!(written.unwrap(), None, "refused: the Match is Hard Locked");
+    let card = s.card(&s.alice).await;
+    assert_eq!(card["my_prediction"], NAVI, "{card}");
+    assert_eq!(
+        card["my_score"],
+        json!({ "team_a": 2, "team_b": 1 }),
+        "{card}"
+    );
+}

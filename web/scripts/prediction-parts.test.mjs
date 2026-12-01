@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  formatScore, mapsToWin, mvpGroups, mvpPicker, mvpWarning, myPickSide, nextMvp, nextScore, partMark,
-  sameScore, scoreChoices, scoreOptions,
+  formatScore, mapsToWin, mvpGroups, mvpPicker, mvpWarning, myPickSide, nextMvp, nextScore, othersPartsHidden,
+  partMark, partsWindow, sameScore, scoreChoices, scoreOptions,
 } from "../src/pages/matches/parts.ts";
 
 const s = (team_a, team_b) => ({ team_a, team_b });
@@ -89,4 +89,54 @@ test("the warning shows only for a pick that left the lineup", () => {
   assert.equal(mvpWarning({ my_mvp_player_id: 10, my_mvp_left_lineup: true }), true);
   assert.equal(mvpWarning({ my_mvp_player_id: 10, my_mvp_left_lineup: false }), false);
   assert.equal(mvpWarning({ my_mvp_player_id: null, my_mvp_left_lineup: true }), false);
+});
+
+// --- ADR-0006: the parts stay open, and hidden, until Hard Lock -----------------------
+
+const NOW = Date.parse("2026-12-02T10:00:00Z");
+const at = (minutes) => new Date(NOW + minutes * 60_000).toISOString();
+const windowCard = (over = {}) => ({
+  status: "upcoming",
+  team_a: { id: 1 },
+  team_b: { id: 2 },
+  my_prediction: 1,
+  ...over,
+  lock: {
+    locked: false,
+    locks_at: at(120),
+    can_predict: true,
+    hard_locks_at: at(120),
+    can_edit_parts: true,
+    ...over.lock,
+  },
+});
+const afterReveal = { locked: true, locks_at: at(-60), can_predict: false, can_edit_parts: true };
+
+test("before the humans' Lock the parts go with the winner buttons", () => {
+  assert.equal(partsWindow(windowCard(), NOW), "with_winner");
+  assert.equal(partsWindow(windowCard({ my_prediction: null }), NOW), "with_winner");
+});
+
+test("after an early Reveal a Member with a winner pick keeps the parts until Hard Lock", () => {
+  assert.equal(partsWindow(windowCard({ lock: afterReveal }), NOW), "after_lock");
+  // The server has not stamped the end of the final edit window yet.
+  assert.equal(partsWindow(windowCard({ lock: { locks_at: at(-1) } }), NOW), "after_lock");
+});
+
+test("no parts without a winner pick, at Hard Lock, or once the Match is not upcoming", () => {
+  assert.equal(partsWindow(windowCard({ my_prediction: null, lock: afterReveal }), NOW), "closed");
+  assert.equal(
+    partsWindow(windowCard({ lock: { ...afterReveal, can_edit_parts: false } }), NOW),
+    "closed",
+    "the server says no (e.g. a Member who joined after the Reveal)",
+  );
+  assert.equal(partsWindow(windowCard({ lock: { ...afterReveal, hard_locks_at: at(0) } }), NOW), "closed");
+  assert.equal(partsWindow(windowCard({ status: "live", lock: afterReveal }), NOW), "closed");
+  assert.equal(partsWindow(windowCard({ team_b: null }), NOW), "closed");
+});
+
+test("a card says others' parts are hidden only while one of the revealed picks hides them", () => {
+  assert.equal(othersPartsHidden(null), false);
+  assert.equal(othersPartsHidden([{ parts_hidden: false }]), false);
+  assert.equal(othersPartsHidden([{ parts_hidden: false }, { parts_hidden: true }]), true);
 });

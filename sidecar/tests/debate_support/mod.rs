@@ -205,11 +205,14 @@ impl Lifecycle {
             .json();
         view["stages"][0]["groups"][0]["matches"][0].clone()
     }
-    /// The bot's revealed Prediction on Alice's Match card.
+    /// The bot's revealed Prediction on Alice's Match card, with the
+    /// optional parts the server hides from her until Hard Lock filled in
+    /// from the stored Prediction (`support::with_stored_parts`).
     pub async fn bot_pick(&self) -> Value {
         let card = self.card().await;
         let revealed = card["predictions"]["revealed"].as_array().unwrap().clone();
-        revealed.into_iter().find(|p| p["is_bot"] == true).unwrap()
+        let pick = revealed.into_iter().find(|p| p["is_bot"] == true).unwrap();
+        crate::support::with_stored_parts(&self.h.app, self.league, MATCH, pick).await
     }
     /// Alice predicts; her final edit window passes and the Match is revealed early.
     pub async fn human_reveals(&self) {

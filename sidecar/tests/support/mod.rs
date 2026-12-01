@@ -180,3 +180,40 @@ impl PickemSolver for Scripts {
         Ok(self.picks.lock().unwrap().clone())
     }
 }
+
+/// A revealed Prediction from a human's Matches view, with its optional parts
+/// (Exact Score, MVP Pick and the Rationale's `p_score` / `mvp_form`) filled in
+/// from the stored Prediction while the server hides them from that human
+/// (`parts_hidden`: another Member's parts show only from Hard Lock on,
+/// ADR-0006). The sidecar tests check what the bot submitted before its Hard
+/// Lock; the server's rule is tested in `tests/api_parts_until_hard_lock.rs`.
+/// A pick that is not hidden is returned unchanged.
+pub async fn with_stored_parts(app: &TestApp, league: i64, game: i64, mut pick: Value) -> Value {
+    if pick["parts_hidden"] != true {
+        return pick;
+    }
+    use kallbet::domain::{LeagueId, MatchId};
+    use kallbet::store::{match_details, predictions};
+    let stored = predictions::for_league(&app.state.db, LeagueId(league))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| {
+            p.match_id == MatchId(game)
+                && serde_json::to_value(p.user_id).unwrap() == pick["user_id"]
+        })
+        .expect("the revealed Prediction is stored");
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let nickname = match stored.mvp_player_id {
+        Some(id) => match_details::nicknames(&mut conn, &[id])
+            .await
+            .unwrap()
+            .remove(&id),
+        None => None,
+    };
+    pick["score"] = serde_json::to_value(stored.score).unwrap();
+    pick["mvp_player_id"] = serde_json::to_value(stored.mvp_player_id).unwrap();
+    pick["mvp_nickname"] = serde_json::to_value(nickname).unwrap();
+    pick["rationale"] = serde_json::to_value(&stored.rationale).unwrap();
+    pick
+}

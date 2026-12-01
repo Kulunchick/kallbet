@@ -434,9 +434,10 @@ async fn after_the_human_early_reveal_only_a_bot_user_can_still_predict_until_ha
     s.predict(&s.oracle, NAVI_FAZE, NAVI).await; // the early draft
     s.humans_reveal_early().await; // more than three hours before the start
 
-    // Humans are Locked (ADR-0003).
-    for human in [&s.alice, &s.bob] {
-        let res = s.try_predict(human, NAVI_FAZE, FAZE).await;
+    // Humans' winner picks are Locked (ADR-0003; ADR-0006 leaves them only
+    // their optional parts until Hard Lock).
+    for (human, other_team) in [(&s.alice, FAZE), (&s.bob, NAVI)] {
+        let res = s.try_predict(human, NAVI_FAZE, other_team).await;
         assert_eq!(res.status, StatusCode::CONFLICT);
         assert_eq!(res.error_code(), "match_locked");
     }
@@ -711,12 +712,18 @@ async fn before_hard_lock_a_bot_user_is_shown_no_revealed_prediction() {
     s.predict(&s.oracle, NAVI_FAZE, NAVI).await;
     let revealed_at = s.humans_reveal_early().await;
     let (alice, bob) = (user_id(&s.alice).await, user_id(&s.bob).await);
-    // The humans do see everything.
+    // The humans see every winner pick; another Member's Exact Score only
+    // from Hard Lock on (ADR-0006).
     let human = s.card(&s.bob, NAVI_FAZE).await;
     assert_eq!(human["predictions"]["revealed_at"], json!(revealed_at));
     assert_eq!(
         revealed(&human),
         pairs(&[("Oracle", NAVI), ("alice", NAVI), ("bob", FAZE)])
+    );
+    assert_eq!(pick_of(&human, "alice")["score"], Value::Null, "{human}");
+    assert_eq!(
+        pick_of(&human, "bob")["score"],
+        json!({ "team_a": 0, "team_b": 2 })
     );
 
     for minutes in [200, 22, 16] {
@@ -769,6 +776,11 @@ async fn before_hard_lock_a_bot_user_is_shown_no_revealed_prediction() {
     assert_eq!(
         pick_of(&card, "bob")["score"],
         json!({ "team_a": 0, "team_b": 2 })
+    );
+    let human = s.card(&s.bob, NAVI_FAZE).await;
+    assert_eq!(
+        pick_of(&human, "alice")["score"],
+        json!({ "team_a": 2, "team_b": 1 })
     );
     assert_eq!(
         s.try_predict(&s.oracle, NAVI_FAZE, FAZE).await.error_code(),

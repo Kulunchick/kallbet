@@ -7,8 +7,8 @@ import { TeamLogo } from "../../components/TeamLogo";
 import type { MatchCard as Card, RevealedPrediction, TeamRef } from "./api";
 import { cardState, hasPreliminaryPick, pickMark } from "./layout";
 import {
-  formatScore, mvpGroups, mvpPicker, mvpWarning, nextMvp, nextScore, partMark, sameScore, scoreChoices,
-  type PartResult, type Score,
+  formatScore, mvpGroups, mvpPicker, mvpWarning, nextMvp, nextScore, othersPartsHidden, partMark, partsWindow,
+  sameScore, scoreChoices, type PartResult, type Score,
 } from "./parts";
 import { RationaleList } from "./RationalePanel";
 import {
@@ -43,8 +43,14 @@ export function MatchCard({ card, now, saving, onPredict, onScore, onMvp, showMe
   const myTeam = [card.team_a, card.team_b].find((team) => team?.id === card.my_prediction);
   const unpicked = showChoices && card.my_prediction === null;
   const showResult = !showChoices && (myTeam !== undefined || card.my_result !== "pending");
-  const scores = showChoices ? scoreChoices(card) : [];
-  const mvp = showChoices ? mvpPicker(card) : "hidden";
+  // ADR-0006: after the humans' Lock my Exact Score and MVP Pick stay open
+  // until Hard Lock (the winner buttons are locked by then).
+  const parts = partsWindow(card, now);
+  const partsOpen = showChoices || parts === "after_lock";
+  const scores = partsOpen ? scoreChoices(card) : [];
+  const mvp = partsOpen ? mvpPicker(card) : "hidden";
+  const hardLocksAt = card.lock.hard_locks_at;
+  const partsHidden = state === "upcoming" && othersPartsHidden(revealed);
 
   const { id: league } = useParams();
   const reveal = useRevealState(revealKey(league, card.id), revealed !== null);
@@ -128,6 +134,14 @@ export function MatchCard({ card, now, saving, onPredict, onScore, onMvp, showMe
         <MvpPicker card={card} unavailable={mvp === "unavailable"} saving={saving} onPick={onMvp} />
       )}
 
+      {!showChoices && parts === "after_lock" && (
+        <p className="text-xs text-emerald-b">
+          {hardLocksAt
+            ? t("parts.openUntil", { time: formatStart(hardLocksAt, language) })
+            : t("parts.open")}
+        </p>
+      )}
+
       {card.lineups && mvp !== "open" && (
         <section aria-label={t("lineups.title")} className="grid grid-cols-2 gap-3 text-xs">
           {(["team_a", "team_b"] as const).map((side) => (
@@ -165,6 +179,14 @@ export function MatchCard({ card, now, saving, onPredict, onScore, onMvp, showMe
       )}
 
       <RationaleList card={card} />
+
+      {partsHidden && (
+        <p className="text-xs text-mute">
+          {hardLocksAt
+            ? t("parts.hiddenUntil", { time: formatStart(hardLocksAt, language) })
+            : t("parts.hidden")}
+        </p>
+      )}
 
       {hasPreliminaryPick(revealed) && (
         <p className="text-xs text-mute">
@@ -388,7 +410,7 @@ function MvpPicker({
 }
 
 /** A Prediction's MVP Pick, with a check or a cross once it is decided. */
-function MvpTag({ nickname, result }: { nickname: string | null; result: PartResult }) {
+function MvpTag({ nickname, result }: { nickname: string | null; result: PartResult | null }) {
   const { t } = useTranslation("matches");
   const mark = partMark(result);
   const tone = mark === "correct" ? "text-emerald-b" : mark === "wrong" ? "text-danger" : "text-mute";
