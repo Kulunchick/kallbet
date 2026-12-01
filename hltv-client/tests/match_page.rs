@@ -64,7 +64,7 @@ fn real_finished_pages_and_derived_upcoming_page() {
                 .iter()
                 .all(|p| p.maps_played == maps && !p.rating_version.is_empty())
         );
-        // Derived from a real finished page; no real pre-Match page has been saved.
+        // Statistics can be absent even when the linked lineup markup is present.
         let upcoming = html.replace("all-content", "none-content");
         let parsed =
             parse_match_details(1, "https://www.hltv.org/matches/1/x", Utc::now(), &upcoming)
@@ -87,4 +87,127 @@ fn real_finished_pages_and_derived_upcoming_page() {
             Err(ParseError::InvalidMarkup(_))
         ));
     }
+}
+
+#[test]
+fn real_pre_match_pages_have_ordered_lineups() {
+    for (id, slug, bytes, expected) in [
+        (
+            2400756,
+            "falcons-vs-100-thieves",
+            include_bytes!("fixtures/match/hltv-match-2400756.html.gz").as_slice(),
+            [
+                (
+                    11283,
+                    [
+                        (429, "karrigan"),
+                        (3741, "NiKo"),
+                        (19230, "m0NESY"),
+                        (12018, "TeSeS"),
+                        (24177, "kyousuke"),
+                    ],
+                ),
+                (
+                    8474,
+                    [
+                        (22695, "sirah"),
+                        (8183, "rain"),
+                        (7592, "device"),
+                        (21816, "Gizmy"),
+                        (23397, "poiii"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            2400757,
+            "betboom-vs-nemiga",
+            include_bytes!("fixtures/match/hltv-match-2400757.html.gz").as_slice(),
+            [
+                (
+                    12394,
+                    [
+                        (11840, "Boombl4"),
+                        (15662, "zorte"),
+                        (18506, "S1ren"),
+                        (20357, "d1Ledez"),
+                        (21667, "Magnojez"),
+                    ],
+                ),
+                (
+                    7969,
+                    [
+                        (19920, "KaiR0N-"),
+                        (20387, "Xant3r"),
+                        (22864, "robo"),
+                        (23317, "khaN"),
+                        (23319, "syph0"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            2400760,
+            "vitality-vs-g2",
+            include_bytes!("fixtures/match/hltv-match-2400760.html.gz").as_slice(),
+            [
+                (
+                    9565,
+                    [
+                        (7322, "apEX"),
+                        (11816, "ropz"),
+                        (11893, "ZywOo"),
+                        (16693, "flameZ"),
+                        (18462, "mezii"),
+                    ],
+                ),
+                (
+                    5995,
+                    [
+                        (20425, "r1nkle"),
+                        (21062, "MATYS"),
+                        (3972, "huNter-"),
+                        (9436, "NertZ"),
+                        (20447, "HeavyGod"),
+                    ],
+                ),
+            ],
+        ),
+    ] {
+        let url = format!("https://www.hltv.org/matches/{id}/{slug}-pgl-major-singapore-2026");
+        let parsed = parse_match_details(id, &url, Utc::now(), &page(bytes))
+            .unwrap_or_else(|error| panic!("Match {id}: {error}"));
+        assert!(parsed.series_totals.is_none(), "Match {id}");
+        assert_eq!(parsed.lineups.len(), expected.len(), "Match {id}");
+        for (team, (team_id, players)) in parsed.lineups.iter().zip(expected) {
+            assert_eq!(team.team_id, team_id, "Match {id}");
+            let actual: Vec<_> = team
+                .players
+                .iter()
+                .map(|p| (p.player_id, p.nickname.as_str()))
+                .collect();
+            assert_eq!(actual, players, "Match {id}, team {team_id}");
+        }
+    }
+}
+
+#[test]
+fn lineups_can_be_unannounced_but_an_incomplete_lineup_is_invalid() {
+    let header = r#"
+        <div class="teamsBox">
+            <div class="team1-gradient"><a href="/team/1/a"><span class="teamName">Team A</span></a></div>
+            <div class="team2-gradient"><a href="/team/2/b"><span class="teamName">Team B</span></a></div>
+        </div>
+        <div class="timeAndEvent"><div class="time" data-unix="1796184000000"></div></div>
+    "#;
+    let url = "https://www.hltv.org/matches/1/x";
+    let empty = parse_match_details(1, url, Utc::now(), header).unwrap();
+    assert!(empty.lineups.is_empty());
+    assert!(empty.series_totals.is_none());
+
+    let broken = format!(r#"{header}<div class="lineups"><div class="lineup"></div></div>"#);
+    assert!(matches!(
+        parse_match_details(1, url, Utc::now(), &broken),
+        Err(ParseError::InvalidMarkup(_))
+    ));
 }

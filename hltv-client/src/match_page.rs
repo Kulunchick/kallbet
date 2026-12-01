@@ -433,6 +433,64 @@ pub struct MatchPage {
     pub series_totals: Option<Vec<SeriesPlayerTotal>>,
 }
 
+fn lineup_player_id(player: ElementRef<'_>) -> Option<i64> {
+    if let Some(id) = player.value().attr("data-player-id") {
+        id.parse().ok().filter(|&id| id > 0)
+    } else {
+        id_after_prefix(player.value().attr("href")?, "/player/")
+    }
+}
+
+fn parse_lineup_players(lineup: ElementRef<'_>) -> Result<Vec<LineupPlayer>, ParseError> {
+    let (player_selector, name_selector) = if lineup
+        .select(&sel(".players .player-compare"))
+        .next()
+        .is_some()
+    {
+        (
+            ".player-compare",
+            ".players td.player:not(.player-image) .player-compare",
+        )
+    } else {
+        (
+            "a[href^='/player/']",
+            ".players td.player a[href^='/player/']",
+        )
+    };
+    let player_selector = sel(player_selector);
+    let name_selector = sel(name_selector);
+    let nickname_selector = sel(".text-ellipsis");
+    let mut players = Vec::new();
+    // Use the photo row for ordering and the matching cell in the nickname row for text.
+    for cell in lineup.select(&sel(".players td.player-image")) {
+        let player_id = cell
+            .select(&player_selector)
+            .next()
+            .and_then(lineup_player_id)
+            .ok_or_else(|| {
+                ParseError::InvalidMarkup("missing or invalid lineup player id".into())
+            })?;
+        let nickname = lineup
+            .select(&name_selector)
+            .filter(|&player| lineup_player_id(player) == Some(player_id))
+            .find_map(|player| player.select(&nickname_selector).next())
+            .map(text_trimmed)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| ParseError::InvalidMarkup("missing lineup nickname".into()))?;
+        if players
+            .iter()
+            .any(|p: &LineupPlayer| p.player_id == player_id)
+        {
+            return Err(ParseError::InvalidMarkup("duplicate lineup player".into()));
+        }
+        players.push(LineupPlayer {
+            player_id,
+            nickname,
+        });
+    }
+    Ok(players)
+}
+
 /// Parse a Match page including announced lineups and, when available, series totals.
 pub fn parse_match_details(
     match_id: i64,
@@ -443,7 +501,13 @@ pub fn parse_match_details(
     let record = parse_match_page_inner(match_id, url, fetched_at, html, false)?;
     let doc = Html::parse_document(html);
     let boxes: Vec<_> = doc.select(&sel(".lineups .lineup")).collect();
-    if boxes.len() != 2 {
+    if boxes.len() != 2
+        && (!boxes.is_empty()
+            || doc
+                .select(&sel(".lineup, #lineups .players, .lineups .players"))
+                .next()
+                .is_some())
+    {
         return Err(ParseError::InvalidMarkup(
             "expected two lineup boxes".into(),
         ));
@@ -456,48 +520,15 @@ pub fn parse_match_details(
             .and_then(|a| a.value().attr("href"))
             .and_then(|h| id_after_prefix(h, "/team/"))
             .ok_or_else(|| ParseError::InvalidMarkup("missing lineup team".into()))?;
-        let mut players = Vec::new();
-        for td in b.select(&sel(".players td.player-image")) {
-            let a = td
-                .select(&sel("a[href^='/player/']"))
-                .next()
-                .ok_or_else(|| ParseError::InvalidMarkup("missing lineup player".into()))?;
-            let href = a.value().attr("href").unwrap_or_default();
-            let player_id = id_after_prefix(href, "/player/")
-                .ok_or_else(|| ParseError::InvalidMarkup("invalid lineup player id".into()))?;
-            let nickname = b
-                .select(&sel(".players td.player a[href^='/player/']"))
-                .find(|link| {
-                    link.value()
-                        .attr("href")
-                        .and_then(|h| id_after_prefix(h, "/player/"))
-                        == Some(player_id)
-                        && link.select(&sel(".text-ellipsis")).next().is_some()
-                })
-                .and_then(|link| link.select(&sel(".text-ellipsis")).next())
-                .map(text_trimmed)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| ParseError::InvalidMarkup("missing lineup nickname".into()))?;
-            if nickname.is_empty()
-                || players
-                    .iter()
-                    .any(|p: &LineupPlayer| p.player_id == player_id)
-            {
-                return Err(ParseError::InvalidMarkup(
-                    "invalid lineup nickname or duplicate player".into(),
-                ));
-            }
-            players.push(LineupPlayer {
-                player_id,
-                nickname,
-            });
-        }
+        let players = parse_lineup_players(b)?;
         if players.len() != 5 || ![record.team_a.id, record.team_b.id].contains(&team_id) {
             return Err(ParseError::InvalidMarkup("invalid lineup".into()));
         }
         lineups.push(Lineup { team_id, players });
     }
-    if lineups[0].team_id == lineups[1].team_id {
+    if let [first, second] = lineups.as_slice()
+        && first.team_id == second.team_id
+    {
         return Err(ParseError::InvalidMarkup("duplicate lineup team".into()));
     }
     if !record.overall_stats.is_empty() {
