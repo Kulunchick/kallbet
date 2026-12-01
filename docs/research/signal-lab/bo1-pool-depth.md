@@ -1,6 +1,6 @@
 # `bo1_pool_depth` — Bo1 map-pool depth and first-ban features (ticket #62)
 
-**Parent:** #33. **Source:** `docs/signal-lab/criteria-research.md` (#56).  
+**Parent:** #33. **Source:** `docs/research/signal-lab/criteria-research.md` (#56).  
 **Status:** Candidate Signal added after spec #33's candidate list was fixed (`added_after_list_fixed = true`), evaluated under protocol `signal-lab/3` alongside `bo1_veto_sim`.  
 **Implementation:** `sidecar/src/adapters/lab/signals/bo1_pool_depth.rs` (registered as `bo1_pool_depth` in `signals::registry()`).  
 **Tests:** `sidecar/tests/lab_bo1_pool_depth.rs`.

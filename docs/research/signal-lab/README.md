@@ -1,8 +1,13 @@
 # Signal Lab on the research archive: reading (ticket #48)
 
-The full report is [report.md](report.md), with the numbers per Event. Everything
-machine-readable is in [report.json](report.json). [catch-up.md](catch-up.md) (simulated Leagues),
-[pickem.md](pickem.md) and [llm.md](llm.md) sit next to it. This page says what the report means.
+This page says what the lab's report on the research archive means. The generated files of that
+run (`report.md` with the numbers per Event, `report.json`, `catch-up.md` for the simulated
+Leagues, `pickem.md` and `llm.md`) are not kept in the tree: they were committed as
+`docs/lab/research/` until the release PR and are read with
+`git show b1021ca:docs/lab/research/report.md` (and so on); the command below regenerates them
+from the archive. The fields the live `Promoted` policy and its tests read are in
+`sidecar/tests/fixtures/lab/research-report.json`. Overview of all research:
+[`../README.md`](../README.md).
 It is the third run, the last of spec #33 before the Holdout: the same archive snapshot as the
 second run, protocol `signal-lab/4`, and nine more Candidate Signals added after the list was
 fixed. What changed, and why, is at the end.
@@ -10,10 +15,10 @@ fixed. What changed, and why, is at the end.
 ## How it was made, and how to make it again
 
 ```
-cargo run --release -p kallbet-ai -- lab --archive <ARCHIVE> --out docs/lab/research --seed 33
+cargo run --release -p kallbet-ai -- lab --archive <ARCHIVE> --out target/lab-research --seed 33
 ```
 
-Then delete `docs/lab/research/audit.sqlite`, the run record, which is not committed. The run
+Keep `target/lab-research/audit.sqlite`, the run record, with the reports it belongs to (it is not committed). The run
 needs no network and calls no provider: it reads only the archive directory.
 
 - **Archive.** A frozen copy of `target/research-archive`, taken 2026-11-26 20:45 UTC after the
@@ -100,7 +105,7 @@ added after the list was fixed.
 | `region_travel` | no evidence | 107 | +0.001 [+0.000, +0.001] | 68.2% → 67.3% | −0.9 pp [−0.9, +0.0] | 105, +0.002 | no evidence, 107, +0.001 | no evidence, 107, +0.001 |
 
 "Detectable" (the smallest log-loss effect these Matches would show four times in five) is in
-[report.md](report.md): about 0.09 to 0.10 for the rating signals, 0.08 for `bo1_veto_sim`, 0.29
+`report.md` of the run: about 0.09 to 0.10 for the rating signals, 0.08 for `bo1_veto_sim`, 0.29
 for `bo5_veto_sim`, under 0.01 for the small adjustments.
 
 `market_rank_rule` names its own subset: on the 127 Matches where the market favourite and the
@@ -176,7 +181,7 @@ section then states the evaluation date.
 
 ## Not about one Match
 
-- **Catch-up mode** ([catch-up.md](catch-up.md), 62 training-side Events; the simulated Leagues
+- **Catch-up mode** (`catch-up.md` of the run, 62 training-side Events; the simulated Leagues
   replay whole Events, so the qualifier rule does not change them). Against 12
   favourite-followers, the chance of finishing first rises with the catch-up policy:
   - at 10% noise, from 0.192 to 0.394;
@@ -186,7 +191,8 @@ section then states the evaluation date.
   Against market-only Members, first rises from 0.963 to 0.984.
 - **Pick'em variants:** not testable on the research archive. None of its Stages has a saved
   Liquipedia opening revision, the opening pairings. On the saved archive (6 Majors,
-  [../pickem.md](../pickem.md)), all three variants are `no evidence` on 18 Stages.
+  `cargo run -p kallbet-ai -- lab --out target/lab`, `pickem.md`), all three variants are
+  `no evidence` on 18 Stages. The research replay of Pick'em is [`../pickem.md`](../pickem.md).
 
 ## LLM track: pending
 
@@ -194,13 +200,13 @@ The recorded answers do not exist yet. Producing them is the operator's run, wit
 per subscription:
 
 ```
-cargo run --release -p kallbet-ai -- lab --archive <ARCHIVE> --out docs/lab/research --seed 33 --llm <LLM_FILE> --answers docs/lab/research/llm-answers.json --budget claude=<RUNS> --budget codex=<RUNS> --budget antigravity=<RUNS>
+cargo run --release -p kallbet-ai -- lab --archive <ARCHIVE> --out target/lab-research --seed 33 --llm <LLM_FILE> --answers docs/research/signal-lab/llm-answers.json --budget claude=<RUNS> --budget codex=<RUNS> --budget antigravity=<RUNS>
 ```
 
 `<ARCHIVE>` is the frozen research snapshot above. The lab refuses `--llm` without an explicit
 `--archive`, because its default is the small test archive. `<LLM_FILE>` starts from
-[../llm.example.json](../llm.example.json). After that run, the same command with
-`--answers docs/lab/research/llm-answers.json` and no `--llm` or `--budget` reproduces it with no
+[llm.example.json](llm.example.json). After that run, the same command with
+`--answers docs/research/signal-lab/llm-answers.json` and no `--llm` or `--budget` reproduces it with no
 provider. This run called no provider.
 
 ## Request counters of the limited Data Sources
@@ -245,8 +251,8 @@ rows.
     its 72% "better rank wins" rate is that leak: the dated Valve snapshot before the Match gives
     65.9%. `rank_gap` therefore reads VRS from the dated Valve snapshots and takes only the HLTV
     badge from the pages (known once its ranking's day is over). Audit:
-    [criteria-research.md](../../signal-lab/criteria-research.md#c1-leakage-audit-ticket-57),
-    script `sidecar/scripts/audit_rank_badges.py`. Promoted; picks as many winners as the anchor.
+    [criteria-research.md](criteria-research.md#c1-leakage-audit-ticket-57),
+    script `git show b1021ca:sidecar/scripts/audit_rank_badges.py`. Promoted; picks as many winners as the anchor.
   - `stacker` (#58): a combiner whose penalty is chosen by winners picked on later training
     Events. Promoted; no more winners picked.
   - `stacker_no_map_elo` (#59): `stacker` without `per_map_rating`, an ablation. Within 0.001 of

@@ -14,10 +14,14 @@ P(>=5) and correct counts equal the replay's cache
 (`target/ml-cache/forecaster-pickem.pkl`) exactly; B reaches five on 14 of 28.
 
 Regenerate from the repo root with the research checkout's Python environment
-(needs the research archive for the Stage manifests):
+(needs the research archive for the Stage manifests). The exporter imports
+`kbml`, which lives only on the research branches, so it was removed from the
+tree in the release PR; it is kept in history at `b1021ca` (on
+`origin/spec-67-live-forecaster`):
 
 ```sh
+git show b1021ca:sidecar/scripts/export_pickem_fixture.py > target/export_pickem_fixture.py
 PYTHONPATH=<ml-forecaster checkout>/research/ml <that checkout>/research/ml/.venv/Scripts/python \
-    sidecar/scripts/export_pickem_fixture.py D:/Projects/KallBet/target/ml-cache/forecaster-pickem.pkl \
+    target/export_pickem_fixture.py <ml-cache>/forecaster-pickem.pkl \
     sidecar/tests/fixtures/pickem_forecast/stages.json
 ```

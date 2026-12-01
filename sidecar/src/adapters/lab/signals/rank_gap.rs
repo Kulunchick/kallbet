@@ -4,7 +4,7 @@
 //! for the VRS rank (the latest dated Valve standings before the cutoff) and
 //! the HLTV world rank (the dated weekly ranking on the HLTV match page
 //! badges). The VRS badge of those pages is not read: the leakage audit found
-//! it moves with the Match's own result (docs/signal-lab/criteria-research.md).
+//! it moves with the Match's own result (docs/research/signal-lab/criteria-research.md).
 //!
 //! The two gaps enter the combiner beside the anchor's market and rating
 //! inputs, fitted walk-forward on the training Matches that have a gap,

@@ -43,16 +43,12 @@ and `Tree::CategoricalDecision` of the
 the exported models have no categorical splits, so only unit tests cover those.
 Logreg needs the research features' fills and refuses non-finite values.
 
-Export from a checkout of `Kulunchick/ml-forecaster` with its Python
-environment (LightGBM 4.7.0, scikit-learn 1.9.1). The archive is read-only;
-keep `KBML_CACHE` and `--out` outside it.
-
-```sh
-python sidecar/scripts/export_forecaster.py --research /path/to/checkout/research/ml --cutoff 2026-11-01T00:00:00Z --out sidecar/tests/fixtures/forecaster
-cargo test -p kallbet-ai --test forecaster -- --nocapture
-```
-
-The committed fixture (`sidecar/tests/fixtures/forecaster`) is that export.
+Production models come from the retrain job (`sidecar/scripts/retrain/`,
+[`deploy.md`](deploy.md), "Forecaster retraining"). The committed test fixture
+(`sidecar/tests/fixtures/forecaster`) was exported once from a checkout of
+`Kulunchick/ml-forecaster` with its Python environment (LightGBM 4.7.0,
+scikit-learn 1.9.1) by a research script that is no longer in the tree; its
+README gives the commit and the command.
 `parity.json` holds 200 in-scope Matches sampled across the training history
 for both models, plus 40 LightGBM rows with cells set to NaN, 0, ±1e-40 and
 1e-36, each with Python's forward, reverse and symmetric probabilities. The

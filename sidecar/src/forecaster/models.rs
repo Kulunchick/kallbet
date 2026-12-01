@@ -7,7 +7,7 @@
 //! a version directory is complete or absent; names starting with `.` are
 //! never read. Versions sort by name, oldest first (the job names them
 //! `<created_at %Y%m%dT%H%M%SZ>-<data digest prefix>`). A flat
-//! `<dir>/<name>.json`, as `scripts/export_forecaster.py` (#65) writes it,
+//! `<dir>/<name>.json`, as the #65 exporter wrote it (the committed fixture),
 //! is the oldest candidate.
 //!
 //! [`load_newest`] takes the newest version that loads and names every newer

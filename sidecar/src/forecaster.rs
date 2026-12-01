@@ -1,7 +1,10 @@
 //! Inference for the research forecasters `lgbm-ext` and `logreg-ext` (#65).
 //!
-//! A model is a metadata JSON written by `sidecar/scripts/export_forecaster.py`
-//! (or the retrain job): format version, name, training cutoff, feature order,
+//! A model is a metadata JSON written by the retrain job
+//! (`sidecar/scripts/retrain/retrain_forecaster.py`, #71) or, for the committed
+//! fixture, by the research exporter of #65 (`git show
+//! b1021ca:sidecar/scripts/export_forecaster.py`): format version, name,
+//! training cutoff, feature order,
 //! antisymmetric flags, a digest of the training data, and either the logreg
 //! parameters or the file name and SHA-256 of a LightGBM text model beside it.
 //! [`Forecaster::load`] refuses a model whose feature order differs from the

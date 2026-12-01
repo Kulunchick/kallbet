@@ -507,7 +507,7 @@ fn the_sample_configurations_select_no_promoted_criterion() {
 }
 
 fn research_report() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/lab/research/report.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lab/research-report.json")
 }
 
 // Finding 7 (review of 6eea194): every promoted Candidate Signal, and the

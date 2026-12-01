@@ -6,8 +6,8 @@
 //! - The Swiss simulation matches Python's (`kbml.pickem_check.simulate`,
 //!   200,000 runs, seed 33) on the research replay's Stages within Monte-Carlo
 //!   error, and strategy B picks the same slip as Python on a historical Stage
-//!   (`tests/fixtures/pickem_forecast/stages.json`, from
-//!   `scripts/export_pickem_fixture.py`).
+//!   (`tests/fixtures/pickem_forecast/stages.json`; its README says how it
+//!   was made).
 //! - Without any forecast the Pick'em is the default profile's (Seam 1).
 //!
 //! Heavy variant (every Stage of the replay at 200,000 runs, release build):

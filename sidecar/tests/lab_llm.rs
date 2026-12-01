@@ -766,7 +766,8 @@ async fn the_lab_subcommand_replays_recorded_answers_and_writes_the_llm_report()
 
 #[tokio::test]
 async fn the_example_llm_file_loads_and_a_zero_budget_starts_no_cli() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/lab/llm.example.json");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/research/signal-lab/llm.example.json");
     let file: llm::LlmFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(file.seatings.len(), 3);
     let work = tempfile::tempdir().unwrap();

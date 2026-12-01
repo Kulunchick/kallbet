@@ -3,7 +3,7 @@
 //! vrs-ranking` (Valve Regional Standings), each linking to the dated ranking
 //! it shows (`/ranking/teams/2026/june/8/<team>`, `/valve-ranking/teams/2026/june/11?teamId=<team>`).
 //!
-//! The leakage audit (docs/signal-lab/criteria-research.md, "Rank badge audit")
+//! The leakage audit (docs/research/signal-lab/criteria-research.md, "Rank badge audit")
 //! found the HLTV badge to be the weekly ranking published on or before the
 //! Match day, and the VRS badge to be dated by the Match day itself and to
 //! already move with that Match's own result. Only the HLTV badge may be read

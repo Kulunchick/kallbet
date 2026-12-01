@@ -113,7 +113,8 @@ not how much we gain.
 
 Question: does a badge show the rank as of the Match, or as of the page fetch (2026-11-26)? And if as of
 the Match, is it the rank *before* the Match? Reproduce with
-`python -I sidecar/scripts/audit_rank_badges.py <research archive>` (offline, read-only; all 1975 pages
+`python -I sidecar/scripts/audit_rank_badges.py <research archive>` (the script is kept in history:
+`git show b1021ca:sidecar/scripts/audit_rank_badges.py`; offline, read-only; all 1975 pages
 with a parsed record and raw HTML, the archive's 48 dated Valve standings).
 
 | Check | VRS badge | HLTV badge |

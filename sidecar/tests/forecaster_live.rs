@@ -1,7 +1,7 @@
 //! Ticket #72 (spec #67): the calibrated forecaster on a live bot. At the
 //! forecaster's seam, with the fixture-backed feature store and the exported
 //! fixture models: its probabilities and picks equal the Python predictions
-//! on the fixture Matches (`picks.json`, `scripts/export_pick_fixture.py`),
+//! on the fixture Matches (`picks.json`, see `tests/fixtures/forecaster/README.md`),
 //! it reads only rows observed before the cutoff, and each fallback names its
 //! reason. Seam 1: the real scheduler against the in-process server, with the
 //! default profile unchanged and the DP catch-up fed the forecaster's p.

@@ -1,0 +1,280 @@
+{
+  "protocol_version": "signal-lab/4",
+  "seed": 33,
+  "resamples": 2000,
+  "level": 0.9,
+  "min_matches": 100,
+  "archive_digest": "a556cc446e2f5e75d4494b0fee8b4240e58e8147b3954e23cd959d5cdc0c7c8a",
+  "archive_files": 15405,
+  "deployment": {
+    "combination": {
+      "extras": [
+        "round_diff_rating.shift",
+        "rank_gap.vrs_rank_gap",
+        "rank_gap.hltv_rank_gap",
+        "lineup_strength.lineup_strength"
+      ],
+      "models": [
+        [
+          "Both",
+          {
+            "matches": 776,
+            "weights": [
+              0.9058465142774949,
+              0.009918135460747705,
+              0.02860133360049555,
+              -0.034776740548381084,
+              0.07883832370545013,
+              0.02170944146639749
+            ]
+          }
+        ],
+        [
+          "MarketOnly",
+          {
+            "matches": 1,
+            "weights": [
+              1.0234760355332326,
+              -0.002665338527710864,
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        [
+          "RatingOnly",
+          {
+            "matches": 1310,
+            "weights": [
+              0.6070889048138759,
+              0.5389973415845136,
+              0.1778421229558162,
+              0.2395566349899514,
+              0.27557951164401345
+            ]
+          }
+        ]
+      ]
+    },
+    "learned_weights": {
+      "extras": [],
+      "models": [
+        [
+          "Both",
+          {
+            "matches": 776,
+            "weights": [
+              0.9379166639620793,
+              0.004242316887164695
+            ]
+          }
+        ],
+        [
+          "MarketOnly",
+          {
+            "matches": 1,
+            "weights": [
+              1.0234795195921502
+            ]
+          }
+        ],
+        [
+          "RatingOnly",
+          {
+            "matches": 1310,
+            "weights": [
+              0.23931237521501839
+            ]
+          }
+        ]
+      ]
+    },
+    "rating_calibration": {
+      "scales": [
+        0.28212504480069667,
+        0.2654752562282128,
+        0.3780465201408234
+      ]
+    }
+  },
+  "selection": {
+    "frozen": [
+      "round_diff_rating",
+      "rank_gap",
+      "lineup_strength"
+    ]
+  },
+  "candidates": [
+    {
+      "name": "rating_calibration",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "learned_weights",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "market_source_pinnacle",
+      "verdict": "no evidence",
+      "reason": "computed on 28 paired Matches, under the floor of 100"
+    },
+    {
+      "name": "market_source_polymarket",
+      "verdict": "no evidence",
+      "reason": "computed on 28 paired Matches, under the floor of 100"
+    },
+    {
+      "name": "market_source_kalshi",
+      "verdict": "no evidence",
+      "reason": "computed on 28 paired Matches, under the floor of 100"
+    },
+    {
+      "name": "market_source_average",
+      "verdict": "no evidence",
+      "reason": "computed on 28 paired Matches, under the floor of 100"
+    },
+    {
+      "name": "line_movement",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "favourite_longshot",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "own_rating",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "recent_form",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "head_to_head",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "llm_adjustment",
+      "verdict": "not testable",
+      "reason": "no LLM answers in this run; produce them with `cargo run -p kallbet-ai -- lab --archive <ARCHIVE> --llm <LLM_FILE> --answers <ANSWERS_FILE> --budget claude=<RUNS> --budget codex=<RUNS> --budget antigravity=<RUNS>`"
+    },
+    {
+      "name": "lineup_strength",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "player_form",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "per_map_rating",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "bo1_pool_depth",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "bo1_veto_sim",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "bo3_veto_sim",
+      "verdict": "no evidence",
+      "reason": "better probabilities but fewer winners picked: the interval of the log-loss difference is below zero, that of the accuracy difference too"
+    },
+    {
+      "name": "bo5_veto_sim",
+      "verdict": "no evidence",
+      "reason": "computed on 52 paired Matches, under the floor of 100"
+    },
+    {
+      "name": "veto_sim",
+      "verdict": "no evidence",
+      "reason": "better probabilities but fewer winners picked: the interval of the log-loss difference is below zero, that of the accuracy difference too"
+    },
+    {
+      "name": "rank_gap",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "market_rank_rule",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "round_diff_rating",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "stacker",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "stacker_no_map_elo",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "roster_stand_in",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "roster_change_30d",
+      "verdict": "harmful",
+      "reason": "the interval of the log-loss difference is above zero: worse than the anchor"
+    },
+    {
+      "name": "roster_stability",
+      "verdict": "harmful",
+      "reason": "the interval of the log-loss difference is above zero: worse than the anchor"
+    },
+    {
+      "name": "roster_coach_change",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "rest_schedule_load",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "stakes",
+      "verdict": "no evidence",
+      "reason": "better overall, but worse on the Matches with a market line (+0.0177)"
+    },
+    {
+      "name": "lan_online",
+      "verdict": "promote",
+      "reason": "the interval of the log-loss improvement excludes zero and the Matches with a market line are not worse"
+    },
+    {
+      "name": "series_format",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    },
+    {
+      "name": "region_travel",
+      "verdict": "no evidence",
+      "reason": "the interval of the log-loss difference includes zero"
+    }
+  ]
+}

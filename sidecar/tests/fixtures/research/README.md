@@ -1,7 +1,7 @@
 # Research fixtures (ticket #36)
 
 Real, unedited responses saved on `2026-11-26` as evidence for
-`docs/signal-lab/map-veto-player-research.md`, and used by the Seam 2 parser
+`docs/research/signal-lab/map-veto-player-research.md`, and used by the Seam 2 parser
 tests in `sidecar/tests/hltv_research_parser.rs` and the local stand-in server
 collector tests in `sidecar/tests/hltv_research_collector.rs`.
 
