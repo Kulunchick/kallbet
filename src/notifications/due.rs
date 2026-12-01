@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
 use super::messages;
 use crate::api::leaderboard::ranking;
+use crate::domain::effective_match::SourcedMatch;
 use crate::domain::scoring::{self, ScoredMatch};
 use crate::domain::{MatchStatus, UserId};
 use crate::league_matches::LeagueMatches;
@@ -69,10 +70,10 @@ fn match_day(game: &crate::domain::Match) -> Option<NaiveDate> {
 /// no scored Match, and days that ended more than [`DIGEST_GRACE`] ago, get
 /// none. Sent to the Members who joined before the day ended.
 fn digests(league: &League, matches: &LeagueMatches, now: DateTime<Utc>, out: &mut Vec<Due>) {
-    let mut days: BTreeMap<NaiveDate, Vec<&crate::domain::Match>> = BTreeMap::new();
+    let mut days: BTreeMap<NaiveDate, Vec<&SourcedMatch>> = BTreeMap::new();
     for m in &matches.view.matches {
         if let Some(day) = match_day(&m.data) {
-            days.entry(day).or_default().push(&m.data);
+            days.entry(day).or_default().push(m);
         }
     }
     let member_ids: Vec<UserId> = matches.profiles.iter().map(|p| p.user_id).collect();
@@ -87,10 +88,10 @@ fn digests(league: &League, matches: &LeagueMatches, now: DateTime<Utc>, out: &m
         if now >= day_end + DIGEST_GRACE {
             continue;
         }
-        let done = |g: &&crate::domain::Match| match g.status {
+        let done = |m: &&SourcedMatch| match m.data.status {
             MatchStatus::Finished | MatchStatus::Cancelled => true,
             MatchStatus::Upcoming | MatchStatus::Live => {
-                start_of(g).is_some_and(|start| start + STALE_AFTER_START <= now)
+                start_of(&m.data).is_some_and(|start| start + STALE_AFTER_START <= now)
             }
         };
         if !games.iter().all(done) {
@@ -98,18 +99,19 @@ fn digests(league: &League, matches: &LeagueMatches, now: DateTime<Utc>, out: &m
         }
         let scored: Vec<ScoredMatch> = games
             .iter()
-            .filter(|g| g.status == MatchStatus::Finished && !g.is_void())
-            .map(|&game| ScoredMatch {
-                game,
-                points: matches.points_for(game.stage),
+            .filter(|m| m.data.status == MatchStatus::Finished && !m.data.is_void())
+            .map(|m| ScoredMatch {
+                game: &m.data,
+                finished_at: m.finished_at,
+                points: matches.points_for(m.data.stage),
                 playoffs: false,
             })
             .collect();
         if scored.is_empty() {
             continue;
         }
-        let gained = scoring::leaderboard(&member_ids, &scored, |user, game| {
-            matches.prediction_of(game, user).map(|p| p.team_id)
+        let gained = scoring::leaderboard(&member_ids, &scored, matches.now, |user, game| {
+            matches.pick_of(game, user)
         });
         for profile in matches.profiles.iter().filter(|p| p.joined_at < day_end) {
             let user = profile.user_id;

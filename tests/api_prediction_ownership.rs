@@ -1,6 +1,7 @@
 //! Seam 1: no API path lets anyone create or change another Member's
 //! Prediction, not a League Admin and not the creator (user story 79, #12),
-//! and not a Bot User's Bearer token (spec #21, #22).
+//! and not a Bot User's Bearer token (spec #21, #22). That holds for every
+//! part of a Prediction: the optional Exact Score too (spec #77, #79).
 
 use axum::http::StatusCode;
 use chrono::Duration;
@@ -19,7 +20,7 @@ async fn user_id(client: &TestClient) -> i64 {
     client.get("/api/me").await.json()["id"].as_i64().unwrap()
 }
 
-async fn my_prediction(client: &TestClient, league: i64) -> Value {
+async fn my_card(client: &TestClient, league: i64) -> Value {
     let res = client.get(&format!("/api/leagues/{league}/matches")).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.text());
     res.json()["stages"][0]["groups"][0]["matches"]
@@ -27,8 +28,27 @@ async fn my_prediction(client: &TestClient, league: i64) -> Value {
         .unwrap()
         .iter()
         .find(|m| m["id"] == NAVI_FAZE)
-        .unwrap()["my_prediction"]
+        .unwrap()
         .clone()
+}
+
+async fn my_prediction(client: &TestClient, league: i64) -> Value {
+    my_card(client, league).await["my_prediction"].clone()
+}
+
+/// The caller's own Exact Score of NAVI vs FaZe.
+async fn my_score(client: &TestClient, league: i64) -> Value {
+    my_card(client, league).await["my_score"].clone()
+}
+
+/// NAVI 2-1, as the Members under test pick it.
+fn navi_2_1() -> Value {
+    json!({ "team_a": 2, "team_b": 1 })
+}
+
+/// FaZe 2-0, as the writers try to set it for someone else.
+fn faze_2_0() -> Value {
+    json!({ "team_a": 0, "team_b": 2 })
 }
 
 #[tokio::test]
@@ -72,7 +92,9 @@ async fn neither_an_admin_nor_the_creator_can_predict_for_another_member() {
     assert!(res.status.is_success(), "{}", res.text());
     poller::tick(&app.state).await;
     let base = format!("/api/leagues/{league}/matches/{NAVI_FAZE}/prediction");
-    let res = carol.put(&base, &json!({ "team_id": NAVI })).await;
+    let res = carol
+        .put(&base, &json!({ "team_id": NAVI, "score": navi_2_1() }))
+        .await;
     assert_eq!(res.status, StatusCode::OK);
     let carol_id = user_id(&carol).await;
     let dave_id = user_id(&dave).await;
@@ -84,6 +106,7 @@ async fn neither_an_admin_nor_the_creator_can_predict_for_another_member() {
             for body in [
                 json!({ "team_id": FAZE, "user_id": target }),
                 json!({ "team_id": FAZE, "user": target, "member_id": target }),
+                json!({ "team_id": FAZE, "score": faze_2_0(), "user_id": target }),
             ] {
                 let res = writer.put(&base, &body).await;
                 assert_eq!(res.status, StatusCode::OK, "{}", res.text());
@@ -132,7 +155,9 @@ async fn neither_an_admin_nor_the_creator_can_predict_for_another_member() {
     }
 
     assert_eq!(my_prediction(&carol, league).await, NAVI);
+    assert_eq!(my_score(&carol, league).await, navi_2_1());
     assert_eq!(my_prediction(&dave, league).await, Value::Null);
+    assert_eq!(my_score(&dave, league).await, Value::Null);
 }
 
 /// Spec #21, ticket #22: a Bot User's Bearer token writes only that Bot
@@ -173,7 +198,9 @@ async fn a_bearer_token_predicts_only_for_its_own_bot_user() {
     poller::tick(&app.state).await;
     let base = format!("/api/leagues/{league}/matches/{NAVI_FAZE}/prediction");
     for c in [&carol, &market] {
-        let res = c.put(&base, &json!({ "team_id": NAVI })).await;
+        let res = c
+            .put(&base, &json!({ "team_id": NAVI, "score": navi_2_1() }))
+            .await;
         assert_eq!(res.status, StatusCode::OK, "{}", res.text());
     }
     let oracle_id = user_id(&oracle).await;
@@ -189,6 +216,7 @@ async fn a_bearer_token_predicts_only_for_its_own_bot_user() {
         for body in [
             json!({ "team_id": FAZE, "user_id": target }),
             json!({ "team_id": FAZE, "user": target, "member_id": target, "bot_key": "market" }),
+            json!({ "team_id": FAZE, "score": faze_2_0(), "user_id": target }),
         ] {
             let res = oracle.put(&base, &body).await;
             assert_eq!(res.status, StatusCode::OK, "{}", res.text());
@@ -225,6 +253,7 @@ async fn a_bearer_token_predicts_only_for_its_own_bot_user() {
     for body in [
         json!({ "team_id": FAZE, "user_id": market_id }),
         json!({ "team_id": FAZE, "bot_key": "market" }),
+        json!({ "team_id": FAZE, "score": faze_2_0(), "user_id": market_id }),
     ] {
         let res = creator.put(&base, &body).await;
         assert_eq!(res.status, StatusCode::OK, "{}", res.text());
@@ -233,7 +262,9 @@ async fn a_bearer_token_predicts_only_for_its_own_bot_user() {
 
     assert_eq!(my_prediction(&oracle, league).await, FAZE);
     assert_eq!(my_prediction(&market, league).await, NAVI);
+    assert_eq!(my_score(&market, league).await, navi_2_1());
     assert_eq!(my_prediction(&carol, league).await, NAVI);
+    assert_eq!(my_score(&carol, league).await, navi_2_1());
     assert_eq!(my_prediction(&dave, league).await, Value::Null);
 }
 

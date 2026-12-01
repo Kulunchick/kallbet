@@ -1,5 +1,6 @@
 import { api } from "../../api/client";
 import type { EventInfo } from "../leagues/api";
+import type { PartResult, Score } from "./parts";
 import type { Rationale } from "./rationale";
 
 export type DataSource = "hltv" | "pandascore" | "liquipedia";
@@ -20,6 +21,10 @@ export type RevealedPrediction = {
   preliminary: boolean;
   /** The Prediction's Rationale, if it has one (#23). */
   rationale: Rationale | null;
+  /** The Exact Score (#79), in the card's team order. */
+  score: Score | null;
+  /** How the Exact Score scored; `null` on a Match that offers none (a Bo1). */
+  score_result: PartResult | null;
 };
 
 /** "N of M predicted"; `revealed` stays null until Reveal (`PredictionsView`). */
@@ -46,8 +51,14 @@ export type MatchCard = {
   score: { team_a: number; team_b: number } | null;
   lock: { locks_at: string | null; locked_at: string | null; locked: boolean; edit_window: boolean; can_predict: boolean };
   my_prediction: number | null;
+  /** My Exact Score (#79), in the card's team order. */
+  my_score: Score | null;
   predictions: Predictions;
-  my_result: "pending" | "correct" | "wrong" | "missing" | "void";
+  /** How my winner pick scored. */
+  my_result: PartResult;
+  /** How my Exact Score scored; `null` on a Match that offers none (a Bo1). */
+  my_score_result: PartResult | null;
+  /** One Point per correct part, times the Stage's Points multiplier. */
   my_points: number;
   /** `null` for a Match a League Admin added by hand. */
   source: DataSource | null;
@@ -71,17 +82,25 @@ export type StageView = {
 
 export type MatchesView = { event: EventInfo; stages: StageView[] };
 
-export type Prediction = { match_id: number; team_id: number; updated_at: string };
+export type Prediction = { match_id: number; team_id: number; score: Score | null; updated_at: string };
 
 export const getMatches = (league: number) => api<MatchesView>(`/leagues/${league}/matches`);
 /**
+ * Replaces my Prediction as a whole: a part left out (`score: null`) is cleared,
+ * so a new winner pick clears the Exact Score.
  * `quiet`: the page shows its own confirmation and its own inline error instead
  * of the shared notices, so each outcome is announced once.
  */
-export const predict = (league: number, match: number, team_id: number, quiet = false) =>
+export const predict = (
+  league: number,
+  match: number,
+  team_id: number,
+  quiet = false,
+  score: Score | null = null,
+) =>
   api<Prediction>(`/leagues/${league}/matches/${match}/prediction`, {
     method: "PUT",
     success: "predictionSaved",
     quiet,
-    body: { team_id },
+    body: { team_id, score },
   });

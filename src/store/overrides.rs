@@ -11,7 +11,7 @@ use sqlx::{Executor, FromRow, Sqlite, SqliteConnection};
 
 pub use crate::domain::effective_match::Field;
 use crate::domain::effective_match::{LeagueOverrides, MatchOverrides, ResultOverride};
-use crate::domain::{LeagueId, MatchId, TeamId, UserId};
+use crate::domain::{LeagueId, MatchId, MatchScore, TeamId, UserId};
 use crate::store::events;
 
 /// One action in a League's Override history.
@@ -24,6 +24,8 @@ pub struct Entry {
     pub cleared: bool,
     pub scheduled_start: Option<DateTime<Utc>>,
     pub winner: Option<TeamId>,
+    /// A `result` Override's map score (#79), in the Match's team order.
+    pub score: Option<MatchScore>,
     pub team_a: Option<TeamId>,
     pub team_b: Option<TeamId>,
     /// `None` once the author's account is gone.
@@ -40,6 +42,8 @@ struct Row {
     cleared: bool,
     scheduled_start: Option<DateTime<Utc>>,
     winner: Option<TeamId>,
+    score_a: Option<u8>,
+    score_b: Option<u8>,
     team_a: Option<TeamId>,
     team_b: Option<TeamId>,
     author_id: Option<UserId>,
@@ -52,6 +56,7 @@ struct Row {
 pub struct NewEntry {
     pub scheduled_start: Option<DateTime<Utc>>,
     pub winner: Option<TeamId>,
+    pub score: Option<MatchScore>,
     pub team_a: Option<TeamId>,
     pub team_b: Option<TeamId>,
     pub cleared: bool,
@@ -63,8 +68,8 @@ pub async fn history<'e>(
     league: LeagueId,
 ) -> Result<Vec<Entry>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT o.id, o.match_id, o.field, o.cleared, o.scheduled_start, o.winner, o.team_a, \
-           o.team_b, o.author_id, u.nickname AS author_nickname, o.created_at \
+        "SELECT o.id, o.match_id, o.field, o.cleared, o.scheduled_start, o.winner, o.score_a, \
+           o.score_b, o.team_a, o.team_b, o.author_id, u.nickname AS author_nickname, o.created_at \
          FROM overrides o LEFT JOIN users u ON u.id = o.author_id \
          WHERE o.league_id = ? ORDER BY o.id",
     )
@@ -81,6 +86,10 @@ pub async fn history<'e>(
                 cleared: r.cleared,
                 scheduled_start: r.scheduled_start,
                 winner: r.winner,
+                score: match (r.score_a, r.score_b) {
+                    (Some(team_a), Some(team_b)) => Some(MatchScore { team_a, team_b }),
+                    _ => None,
+                },
                 team_a: r.team_a,
                 team_b: r.team_b,
                 author_id: r.author_id,
@@ -103,8 +112,8 @@ pub async fn record<'e>(
 ) -> Result<i64, sqlx::Error> {
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO overrides (league_id, match_id, field, cleared, scheduled_start, winner, \
-           team_a, team_b, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         RETURNING id",
+           score_a, score_b, team_a, team_b, author_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(league)
     .bind(game)
@@ -112,6 +121,8 @@ pub async fn record<'e>(
     .bind(entry.cleared)
     .bind(entry.scheduled_start)
     .bind(entry.winner)
+    .bind(entry.score.map(|s| s.team_a))
+    .bind(entry.score.map(|s| s.team_b))
     .bind(entry.team_a)
     .bind(entry.team_b)
     .bind(author)
@@ -138,9 +149,13 @@ pub fn in_force(history: &[Entry]) -> HashMap<MatchId, MatchOverrides> {
             Field::ScheduledStart => o.scheduled_start = entry.scheduled_start,
             Field::Result => {
                 o.result = Some(match entry.winner {
-                    Some(team) => ResultOverride::Winner(team),
+                    Some(team) => ResultOverride::Winner {
+                        team,
+                        score: entry.score,
+                    },
                     None => ResultOverride::Void,
-                })
+                });
+                o.result_at = Some(entry.created_at);
             }
             Field::Teams => {
                 if let (Some(a), Some(b)) = (entry.team_a, entry.team_b) {

@@ -6,6 +6,7 @@ import { Avatar } from "../../components/Avatar";
 import { TeamLogo } from "../../components/TeamLogo";
 import type { MatchCard as Card, RevealedPrediction, TeamRef } from "./api";
 import { cardState, hasPreliminaryPick, pickMark } from "./layout";
+import { formatScore, nextScore, partMark, sameScore, scoreChoices, type PartResult, type Score } from "./parts";
 import { RationaleList } from "./RationalePanel";
 import {
   nextRevealState, REVEAL_CUE_FADE_MS, REVEAL_CUE_MS, revealDelayMs, revealKey, revealTracker,
@@ -18,11 +19,13 @@ type Props = {
   now: number;
   saving: boolean;
   onPredict: (team: TeamRef) => void;
+  /** Sets (or, with `null`, clears) my Exact Score for my picked team. */
+  onScore: (score: Score | null) => void;
   /** Also show where the data comes from, how fresh it is and League Overrides. */
   showMeta?: boolean;
 };
 
-export function MatchCard({ card, now, saving, onPredict, showMeta = false }: Props) {
+export function MatchCard({ card, now, saving, onPredict, onScore, showMeta = false }: Props) {
   const { t, i18n } = useTranslation("matches");
   const language = i18n.resolvedLanguage ?? "en";
   const locksAt = card.lock.locks_at ? Date.parse(card.lock.locks_at) : null;
@@ -35,6 +38,7 @@ export function MatchCard({ card, now, saving, onPredict, showMeta = false }: Pr
   const myTeam = [card.team_a, card.team_b].find((team) => team?.id === card.my_prediction);
   const unpicked = showChoices && card.my_prediction === null;
   const showResult = !showChoices && (myTeam !== undefined || card.my_result !== "pending");
+  const scores = showChoices ? scoreChoices(card) : [];
 
   const { id: league } = useParams();
   const reveal = useRevealState(revealKey(league, card.id), revealed !== null);
@@ -105,6 +109,15 @@ export function MatchCard({ card, now, saving, onPredict, showMeta = false }: Pr
         {side(card.team_b, "end")}
       </div>
 
+      {scores.length > 0 && (
+        <ScorePicker
+          choices={scores}
+          current={card.my_score}
+          saving={saving}
+          onPick={(score) => onScore(nextScore(card.my_score, score))}
+        />
+      )}
+
       {card.lineups && (
         <section aria-label={t("lineups.title")} className="grid grid-cols-2 gap-3 text-xs">
           {(["team_a", "team_b"] as const).map((side) => (
@@ -136,7 +149,13 @@ export function MatchCard({ card, now, saving, onPredict, showMeta = false }: Pr
           {unpicked && <>{" · "}{t("unpickedHint")}</>}
         </span>
         {showResult && (
-          <PredictionResult result={card.my_result} team={myTeam ?? undefined} points={card.my_points} />
+          <PredictionResult
+            result={card.my_result}
+            team={myTeam ?? undefined}
+            points={card.my_points}
+            score={card.my_score}
+            scoreResult={card.my_score_result}
+          />
         )}
         {showMeta && <MetaLine card={card} settled={settled} now={now} language={language} />}
       </footer>
@@ -226,10 +245,80 @@ function MetaLine({
   );
 }
 
-function PredictionResult({ result, team, points }: { result: Card["my_result"]; team?: TeamRef; points: number }) {
+/**
+ * The Exact Score buttons of an open card, for the team I picked: a click sets
+ * that score, a click on my score clears it.
+ */
+function ScorePicker({
+  choices, current, saving, onPick,
+}: {
+  choices: Score[];
+  current: Score | null;
+  saving: boolean;
+  onPick: (score: Score) => void;
+}) {
+  const { t } = useTranslation("matches");
+  return (
+    <div role="group" aria-label={t("score.label")} className="flex flex-wrap items-center gap-2 text-[13px]">
+      <span className="text-mute">{t("score.label")}</span>
+      {choices.map((score) => {
+        const mine = sameScore(current, score);
+        return (
+          <button
+            key={formatScore(score)}
+            type="button"
+            aria-pressed={mine}
+            aria-label={t("score.pick", { score: formatScore(score) })}
+            disabled={saving}
+            onClick={() => onPick(score)}
+            className={`tap inline-flex min-w-12 items-center justify-center rounded-lg border px-3 text-sm font-bold tabular-nums active:scale-[.97] motion-reduce:active:scale-100 disabled:cursor-wait disabled:opacity-60 ${mine
+              ? "border-emerald-a bg-emerald-a/10 text-emerald-b shadow-[inset_0_0_0_1px_var(--color-emerald-a)]"
+              : "border-line bg-raised [@media(hover:hover)_and_(pointer:fine)]:hover:border-emerald-a"}`}
+          >
+            {formatScore(score)}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A Prediction's Exact Score, with a check or a cross once it is decided. */
+function ScoreTag({ score, result }: { score: Score; result: PartResult | null }) {
+  const { t } = useTranslation("matches");
+  const mark = partMark(result);
+  const tone = mark === "correct" ? "text-emerald-b" : mark === "wrong" ? "text-danger" : "text-mute";
+  const label = mark ? t(`score.${mark}`, { score: formatScore(score) }) : t("score.of", { score: formatScore(score) });
+  return (
+    <span className={`font-semibold tabular-nums ${tone}`} title={label}>
+      <span aria-hidden="true">
+        {formatScore(score)}
+        {mark && <>{" "}{mark === "correct" ? "✓" : "✕"}</>}
+      </span>
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
+function PredictionResult({
+  result, team, points, score, scoreResult,
+}: {
+  result: Card["my_result"];
+  team?: TeamRef;
+  points: number;
+  score: Score | null;
+  scoreResult: PartResult | null;
+}) {
   const { t } = useTranslation("matches");
   const correct = result === "correct";
   const wrong = result === "wrong";
+  const myScore = score && (
+    <>
+      <span aria-hidden="true">{" · "}</span>
+      <span className="sr-only">{" "}</span>
+      <ScoreTag score={score} result={scoreResult} />
+    </>
+  );
   if (correct || wrong) {
     return (
       <span className={`font-semibold ${correct ? "text-emerald-b" : "text-danger"}`}>
@@ -242,7 +331,8 @@ function PredictionResult({ result, team, points }: { result: Card["my_result"];
             {t("youPicked", { team: team.name })}
           </>
         )}
-        {correct && points > 0 && (
+        {myScore}
+        {points > 0 && (
           <>
             <span aria-hidden="true">{" · "}</span>
             <span className="font-bold text-gold-a">{t("pointsEarned", { count: points })}</span>
@@ -254,6 +344,7 @@ function PredictionResult({ result, team, points }: { result: Card["my_result"];
   return (
     <span className="text-mute">
       {team ? t("youPicked", { team: team.name }) : result !== "pending" && t(`result.${result}`)}
+      {myScore}
     </span>
   );
 }
@@ -331,11 +422,21 @@ function RevealedPick({ pick, delayMs }: { pick: RevealedPrediction; delayMs: nu
   const { t } = useTranslation("matches");
   const mark = pickMark(pick);
   const style = delayMs === null ? undefined : ({ "--reveal-delay": `${delayMs}ms` } as CSSProperties);
+  const score = pick.score && (
+    <span className="pr-1.5 text-xs">
+      <ScoreTag score={pick.score} result={pick.score_result} />
+    </span>
+  );
   if (mark === "human") {
     return (
-      <li title={pick.nickname} style={style}>
+      <li
+        title={pick.nickname}
+        style={style}
+        className={score ? "flex items-center gap-1 rounded-full border border-line bg-raised" : undefined}
+      >
         <Avatar url={pick.avatar_url} nickname={pick.nickname} className="size-6" />
         <span className="sr-only">{pick.nickname}</span>
+        {score}
       </li>
     );
   }
@@ -352,6 +453,7 @@ function RevealedPick({ pick, delayMs }: { pick: RevealedPrediction; delayMs: nu
         {t("bot.badge")}{preliminary && "*"}
       </span>
       <span className="sr-only">{label}</span>
+      {score}
     </li>
   );
 }

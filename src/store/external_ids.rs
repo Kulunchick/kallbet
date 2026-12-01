@@ -353,6 +353,7 @@ struct SettledMatchRow {
     score_a: Option<i64>,
     score_b: Option<i64>,
     actual_start: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     source: String,
 }
 
@@ -369,7 +370,8 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
         .execute(&mut *tx)
         .await?;
     let from_row: Option<SettledMatchRow> = sqlx::query_as(
-        "SELECT status, winner, score_a, score_b, actual_start, source FROM matches WHERE id = ?",
+        "SELECT status, winner, score_a, score_b, actual_start, finished_at, source \
+         FROM matches WHERE id = ?",
     )
     .bind(from)
     .fetch_optional(&mut *tx)
@@ -442,13 +444,14 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
     {
         sqlx::query(
             "UPDATE matches SET status = ?, winner = ?, score_a = ?, score_b = ?, \
-               actual_start = COALESCE(actual_start, ?), source = ? WHERE id = ?",
+               actual_start = COALESCE(actual_start, ?), finished_at = ?, source = ? WHERE id = ?",
         )
         .bind(&from_row.status)
         .bind(from_row.winner)
         .bind(from_row.score_a)
         .bind(from_row.score_b)
         .bind(from_row.actual_start)
+        .bind(from_row.finished_at)
         .bind(&from_row.source)
         .bind(to)
         .execute(&mut *tx)
@@ -456,13 +459,16 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
     }
 
     sqlx::query(
-        "INSERT INTO predictions (league_id, match_id, user_id, team_id, updated_at, rationale_json) \
-         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json \
+        "INSERT INTO predictions (league_id, match_id, user_id, team_id, updated_at, rationale_json, \
+           score_a, score_b) \
+         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json, score_a, score_b \
          FROM predictions WHERE match_id = ? \
          ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
            team_id = excluded.team_id, \
            updated_at = excluded.updated_at, \
-           rationale_json = excluded.rationale_json \
+           rationale_json = excluded.rationale_json, \
+           score_a = excluded.score_a, \
+           score_b = excluded.score_b \
          WHERE excluded.updated_at > predictions.updated_at",
     )
     .bind(to)
@@ -700,13 +706,16 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(rekey_match(&db, MatchId(-19), MatchId(2400579)).await.unwrap());
-
-        let local_left: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM matches WHERE id = -19")
-                .fetch_optional(&db)
+        assert!(
+            rekey_match(&db, MatchId(-19), MatchId(2400579))
                 .await
-                .unwrap();
+                .unwrap()
+        );
+
+        let local_left: Option<(i64,)> = sqlx::query_as("SELECT id FROM matches WHERE id = -19")
+            .fetch_optional(&db)
+            .await
+            .unwrap();
         assert!(local_left.is_none());
 
         let preds: Vec<(i64, i64)> = sqlx::query_as(

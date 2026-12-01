@@ -159,9 +159,8 @@ impl SwissPickem {
 /// The teams of a Swiss Stage, in id order. See the module docs.
 pub fn swiss_teams(view: &EventView, stage: StageOrdinal) -> Vec<TeamId> {
     let in_stage = || view.matches.iter().filter(|m| m.data.stage == stage);
-    let round_one = |m: &&SourcedMatch| {
-        matches!(m.data.placement, MatchPlacement::Swiss { round: 1, .. })
-    };
+    let round_one =
+        |m: &&SourcedMatch| matches!(m.data.placement, MatchPlacement::Swiss { round: 1, .. });
     let first_round: Vec<&SourcedMatch> = in_stage().filter(round_one).collect();
     let source: Vec<&SourcedMatch> = if first_round.is_empty() {
         in_stage().collect()
@@ -295,8 +294,9 @@ pub fn evaluate_lock(inputs: &LockInputs<'_>) -> Stamps {
         .or_else(|| hard_lock_due(view, stage, now));
     let early = match edit_until {
         Some(ends) => (ends <= now).then_some(ends),
-        None => (!awaited.is_empty() && awaited.iter().all(|u| submitted.contains(u)))
-            .then_some(now),
+        None => {
+            (!awaited.is_empty() && awaited.iter().all(|u| submitted.contains(u))).then_some(now)
+        }
     };
     Stamps {
         locked_at: stored
@@ -594,6 +594,7 @@ mod tests {
             },
             source: DataSourceKind::Hltv,
             updated_at: at(0, 0),
+            finished_at: None,
         };
         EventView {
             event: Event {
@@ -604,7 +605,10 @@ mod tests {
             },
             stages: Vec::new(),
             teams: Vec::new(),
-            matches: vec![game(1, first_start), game(2, first_start + chrono::Duration::hours(3))],
+            matches: vec![
+                game(1, first_start),
+                game(2, first_start + chrono::Duration::hours(3)),
+            ],
         }
     }
 
@@ -674,15 +678,36 @@ mod tests {
     fn the_final_edit_window_delays_the_early_lock_to_its_end() {
         let v = view(at(14, 0));
         let both = [ALICE, BOB];
-        let during = run(&v, Stamps::default(), &both, &both, Some(at(12, 5)), at(12, 4));
+        let during = run(
+            &v,
+            Stamps::default(),
+            &both,
+            &both,
+            Some(at(12, 5)),
+            at(12, 4),
+        );
         assert_eq!(during, Stamps::default());
 
-        let after = run(&v, Stamps::default(), &both, &both, Some(at(12, 5)), at(12, 30));
+        let after = run(
+            &v,
+            Stamps::default(),
+            &both,
+            &both,
+            Some(at(12, 5)),
+            at(12, 30),
+        );
         assert_eq!(after.locked_at, Some(at(12, 5)));
         assert_eq!(after.hard_locked_at, None);
 
         // The Stage starting caps the window.
-        let capped = run(&v, Stamps::default(), &both, &both, Some(at(14, 3)), at(14, 1));
+        let capped = run(
+            &v,
+            Stamps::default(),
+            &both,
+            &both,
+            Some(at(14, 3)),
+            at(14, 1),
+        );
         assert_eq!(capped.locked_at, Some(at(14, 0)));
         assert_eq!(capped.hard_locked_at, Some(at(14, 0)));
     }
@@ -709,9 +734,15 @@ mod tests {
 
         // Postponed afterwards: both stay.
         let postponed = view(at(18, 0));
-        assert_eq!(run(&postponed, hard, &[ALICE], &[ALICE], None, at(14, 20)), hard);
+        assert_eq!(
+            run(&postponed, hard, &[ALICE], &[ALICE], None, at(14, 20)),
+            hard
+        );
         // Postponed before it came: the humans stay Locked, a Bot User has
         // until the new start.
-        assert_eq!(run(&postponed, early, &[ALICE], &[ALICE], None, at(14, 20)), early);
+        assert_eq!(
+            run(&postponed, early, &[ALICE], &[ALICE], None, at(14, 20)),
+            early
+        );
     }
 }

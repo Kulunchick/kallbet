@@ -7,6 +7,7 @@ import { errorMessage } from "../../api/client";
 import { getLeague } from "../leagues/api";
 import { useLoad } from "../../api/useLoad";
 import { getMatches } from "../matches/api";
+import { formatScore, scoreOptions, type Format } from "../matches/parts";
 import { formatStart } from "../matches/time";
 import {
   addMatch,
@@ -114,7 +115,10 @@ function describe(t: ReturnType<typeof useTranslation>["t"], e: Entry, language:
         time: e.scheduled_start ? formatStart(e.scheduled_start, language) : "?",
       });
     case "result":
-      return e.void ? t("describe.void") : t("describe.winner", { team: e.winner?.name ?? "?" });
+      if (e.void) return t("describe.void");
+      return e.score
+        ? t("describe.winnerScore", { team: e.winner?.name ?? "?", score: formatScore(e.score) })
+        : t("describe.winner", { team: e.winner?.name ?? "?" });
     case "teams":
       return t("describe.teams", { a: e.team_a?.name ?? "?", b: e.team_b?.name ?? "?" });
     case "hidden":
@@ -163,6 +167,9 @@ function History({ entries }: { entries: Entry[] }) {
 
 type Action = "scheduled_start" | "winner" | "void" | "teams" | "hidden";
 
+/** A Match the form can correct; `format` is known for the visible ones. */
+type FormMatch = MatchRef & { format?: Format };
+
 function AdminTools({
   league,
   data,
@@ -178,7 +185,7 @@ function AdminTools({
   const warnings = useLoad(() => getWarnings(league), [league]).result;
   const [error, setError] = useState<unknown>(null);
 
-  const visible: MatchRef[] =
+  const visible: FormMatch[] =
     matches.state === "ready"
       ? matches.data.stages.flatMap((s) =>
           s.groups.flatMap((g) =>
@@ -189,12 +196,13 @@ function AdminTools({
               team_b: m.team_b,
               scheduled_start: m.scheduled_start,
               status: m.status,
+              format: m.format,
             })),
           ),
         )
       : [];
   const hiddenIds = new Set(data.hidden.map((m) => m.id));
-  const all = [...visible.filter((m) => !hiddenIds.has(m.id)), ...data.hidden];
+  const all: FormMatch[] = [...visible.filter((m) => !hiddenIds.has(m.id)), ...data.hidden];
 
   const [pending, setPending] = useState<string | null>(null);
 
@@ -302,7 +310,7 @@ function OverrideForm({
   teams,
   onSubmit,
 }: {
-  matches: MatchRef[];
+  matches: FormMatch[];
   teams: { id: number; name: string }[];
   onSubmit: (match: number, body: OverrideBody) => void;
 }) {
@@ -315,13 +323,19 @@ function OverrideForm({
   const [teamB, setTeamB] = useState<number | null>(null);
   const selected = matches.find((m) => m.id === matchId) ?? null;
   const players = [selected?.team_a, selected?.team_b].filter((x) => x != null);
+  // The map scores the chosen winner can have won by (none on a Bo1).
+  const winnerSide = winner === null ? null : selected?.team_a?.id === winner ? "a" : selected?.team_b?.id === winner ? "b" : null;
+  const scores = selected?.format && winnerSide ? scoreOptions(selected.format, winnerSide) : [];
+  const [scoreKey, setScoreKey] = useState("");
+  const score = scores.find((s) => formatScore(s) === scoreKey) ?? null;
 
   const body = (): OverrideBody | null => {
     switch (action) {
       case "scheduled_start":
         return start ? { field: "scheduled_start", scheduled_start: new Date(start).toISOString() } : null;
       case "winner":
-        return winner !== null ? { field: "result", winner } : null;
+        if (winner === null) return null;
+        return score ? { field: "result", winner, score } : { field: "result", winner };
       case "void":
         return { field: "result", void: true };
       case "teams":
@@ -381,6 +395,23 @@ function OverrideForm({
       )}
       {action === "winner" && (
         <TeamSelect label={t("form.winner")} teams={players} value={winner} onChange={setWinner} />
+      )}
+      {action === "winner" && scores.length > 0 && (
+        <label className="flex flex-col gap-1 text-sm">
+          {t("form.score")}
+          <select
+            className="min-h-11 rounded-lg border border-line bg-raised px-3 py-2 text-base text-fg tabular-nums"
+            value={score ? scoreKey : ""}
+            onChange={(e) => setScoreKey(e.target.value)}
+          >
+            <option value="">{t("form.noScore")}</option>
+            {scores.map((s) => (
+              <option key={formatScore(s)} value={formatScore(s)}>
+                {formatScore(s)}
+              </option>
+            ))}
+          </select>
+        </label>
       )}
       {action === "teams" && (
         <>

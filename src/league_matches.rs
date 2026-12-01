@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::domain::effective_match::{self, EventView, LeagueOverrides};
+use crate::domain::effective_match::{self, EventView, LeagueOverrides, SourcedMatch};
 use crate::domain::lock_reveal::{self, MemberSpan, Outcome};
+use crate::domain::scoring::{self, Judgement, Pick};
 use crate::domain::{MatchId, StageKind, StageOrdinal, UserId};
 use crate::store::events;
 use crate::store::leagues::{self, League, MemberProfile};
@@ -38,6 +39,9 @@ pub struct LeagueMatches {
     /// The League's hand-added Matches and Overrides in force (#13), already
     /// applied in `view`; for showing which fields are overridden.
     pub overrides: LeagueOverrides,
+    /// The moment of the evaluation: what scoring judges at (an optional
+    /// part of a Prediction may turn Void some time after the finish).
+    pub now: DateTime<Utc>,
 }
 
 impl LeagueMatches {
@@ -53,6 +57,21 @@ impl LeagueMatches {
         self.predictions
             .iter()
             .find(|p| p.match_id == id && p.user_id == user)
+    }
+
+    /// `user`'s Prediction on Match `id` as scoring sees it.
+    pub fn pick_of(&self, id: MatchId, user: UserId) -> Option<Pick> {
+        self.prediction_of(id, user).map(Prediction::pick)
+    }
+
+    /// Every part of `user`'s (possible) Prediction on `game`, judged now.
+    pub fn judge(&self, game: &SourcedMatch, user: UserId) -> Judgement {
+        scoring::judge_prediction(
+            &game.data,
+            game.finished_at,
+            self.pick_of(game.data.id, user).as_ref(),
+            self.now,
+        )
     }
 }
 
@@ -188,5 +207,6 @@ pub async fn evaluate_in(
         members,
         profiles: leagues::members(&mut *db, league.id).await?,
         overrides,
+        now,
     })
 }
