@@ -30,8 +30,8 @@ use crate::api::leagues::require_member;
 use crate::auth::session::CurrentUser;
 use crate::domain::effective_match::SourcedMatch;
 use crate::domain::exact_score;
-use crate::domain::mvp_pick;
 use crate::domain::lock_reveal::Outcome;
+use crate::domain::mvp_pick;
 use crate::domain::rationale::Rationale;
 use crate::domain::scoring::Verdict;
 use crate::domain::{
@@ -199,7 +199,7 @@ pub struct RevealedPrediction {
     pub mvp_player_id: Option<i64>,
     /// The picked player's nickname (known even after he left the lineup).
     pub mvp_nickname: Option<String>,
-    /// How the MVP Pick scored (`pending` until #83 decides it).
+    /// How the MVP Pick scored.
     pub mvp_result: Verdict,
 }
 
@@ -229,6 +229,7 @@ fn predictions_view(
         made.iter()
             .filter_map(|p| {
                 let member = matches.profiles.iter().find(|m| m.user_id == p.user_id)?;
+                let judgement = matches.judge(game, p.user_id);
                 Some(RevealedPrediction {
                     user_id: p.user_id,
                     nickname: member.nickname.clone(),
@@ -238,10 +239,10 @@ fn predictions_view(
                     preliminary: member.is_bot && !outcome.is_hard_locked(),
                     rationale: p.rationale.clone(),
                     score: score_of(game, p),
-                    score_result: matches.judge(game, p.user_id).score,
+                    score_result: judgement.score,
                     mvp_player_id: p.mvp_player_id,
                     mvp_nickname: p.mvp_player_id.and_then(|id| nicknames.get(&id).cloned()),
-                    mvp_result: matches.judge(game, p.user_id).mvp,
+                    mvp_result: judgement.mvp,
                 })
             })
             .collect()
@@ -264,6 +265,8 @@ pub struct MatchCard {
     /// #81: the announced lineups of the Match's current teams; `null` until
     /// known (and always for a Match HLTV does not know: local id, by hand).
     pub lineups: Option<MatchLineups>,
+    /// Every player tied for the highest series Rating on a finished Match.
+    pub mvp: Option<Vec<MatchMvp>>,
     pub format: MatchFormat,
     /// A Playoffs Match's slot within its round (its group's
     /// `rounds_before_final`): the winners of slots 2n and 2n+1 meet in slot
@@ -293,7 +296,7 @@ pub struct MatchCard {
     /// #79: how my Exact Score scored, the same way; `null` on a Match that
     /// offers none (a Bo1).
     pub my_score_result: Option<Verdict>,
-    /// #82: how my MVP Pick scored (`pending` until #83 decides it).
+    /// How my MVP Pick scored.
     pub my_mvp_result: Verdict,
     /// Every correct part's Point, times the Stage's Points multiplier.
     pub my_points: u32,
@@ -305,6 +308,13 @@ pub struct MatchCard {
     /// (`scheduled_start`, `result`, `teams`), and whether it was added by hand.
     pub overridden: Vec<crate::domain::effective_match::Field>,
     pub added_by_hand: bool,
+}
+
+#[derive(Serialize)]
+pub struct MatchMvp {
+    pub id: i64,
+    pub nickname: String,
+    pub rating: f64,
 }
 
 #[derive(Serialize)]
@@ -330,7 +340,11 @@ impl MatchLineups {
 
     /// The ids of the ten players an MVP Pick may name.
     pub fn player_ids(&self) -> Vec<i64> {
-        self.team_a.iter().chain(&self.team_b).map(|p| p.id).collect()
+        self.team_a
+            .iter()
+            .chain(&self.team_b)
+            .map(|p| p.id)
+            .collect()
     }
 }
 
@@ -390,9 +404,28 @@ pub fn view_for(
             let judgement = matches.judge(m, viewer.id);
             let mine = matches.prediction_of(game.id, viewer.id);
             let lineup = MatchLineups::of(game, lineups.get(&game.id));
+            let stats = matches.player_stats(game.id);
+            let mvp = if game.status == MatchStatus::Finished && !game.is_void() {
+                mvp_pick::top_rating(stats).map(|rating| {
+                    stats
+                        .iter()
+                        .filter(|p| p.maps_played > 0 && p.rating == rating)
+                        .map(|p| MatchMvp {
+                            id: p.id,
+                            nickname: p.nickname.clone(),
+                            rating,
+                        })
+                        .collect()
+                })
+            } else {
+                None
+            };
             let my_mvp = mine.and_then(|p| p.mvp_player_id);
             let my_mvp_left_lineup = my_mvp.is_some_and(|player| {
-                mvp_pick::left_lineup(lineup.as_ref().map(MatchLineups::player_ids).as_deref(), player)
+                mvp_pick::left_lineup(
+                    lineup.as_ref().map(MatchLineups::player_ids).as_deref(),
+                    player,
+                )
             });
             groups
                 .entry((key.order(), key))
@@ -402,6 +435,7 @@ pub fn view_for(
                     team_a: team(game.team_a),
                     team_b: team(game.team_b),
                     lineups: lineup,
+                    mvp,
                     format: game.format,
                     bracket_slot: match game.placement {
                         MatchPlacement::Playoffs { slot, .. } => Some(slot),

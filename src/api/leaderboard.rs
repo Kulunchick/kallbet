@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::api::leagues::require_member;
 use crate::auth::session::CurrentUser;
 use crate::domain::scoring::{self, LeaderboardRow, ScoredMatch};
-use crate::domain::{LeagueId, StageKind, UserId};
+use crate::domain::{LeagueId, UserId};
 use crate::error::ApiResult;
 use crate::league_matches::{self, LeagueMatches};
 use crate::state::AppState;
@@ -32,15 +32,7 @@ pub fn ranking(matches: &LeagueMatches, members: &[UserId]) -> Vec<LeaderboardRo
         .view
         .matches
         .iter()
-        .map(|m| ScoredMatch {
-            game: &m.data,
-            finished_at: m.finished_at,
-            points: matches.points_for(m.data.stage),
-            playoffs: matches
-                .view
-                .stage(m.data.stage)
-                .is_some_and(|s| s.kind == StageKind::Playoffs),
-        })
+        .map(|m| matches.scored(m))
         .collect();
     scoring::leaderboard(members, &games, matches.now, |user, game| {
         matches.pick_of(game, user)
@@ -66,6 +58,7 @@ struct Row {
     percent_correct: Option<u32>,
     /// #79: correct Exact Scores.
     exact_scores: u32,
+    mvps: u32,
 }
 
 async fn show(
@@ -91,6 +84,7 @@ async fn show(
                 playoff_points: s.playoff_points,
                 percent_correct: s.percent_correct(),
                 exact_scores: s.exact_scores,
+                mvps: s.mvps,
             })
         })
         .collect();

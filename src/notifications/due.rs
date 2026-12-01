@@ -100,12 +100,7 @@ fn digests(league: &League, matches: &LeagueMatches, now: DateTime<Utc>, out: &m
         let scored: Vec<ScoredMatch> = games
             .iter()
             .filter(|m| m.data.status == MatchStatus::Finished && !m.data.is_void())
-            .map(|m| ScoredMatch {
-                game: &m.data,
-                finished_at: m.finished_at,
-                points: matches.points_for(m.data.stage),
-                playoffs: false,
-            })
+            .map(|m| matches.scored(m))
             .collect();
         if scored.is_empty() {
             continue;

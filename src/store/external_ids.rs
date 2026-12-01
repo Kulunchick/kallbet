@@ -390,6 +390,7 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
             "UPDATE prediction_edit_windows SET match_id = ? WHERE match_id = ?",
             "UPDATE match_locks SET match_id = ? WHERE match_id = ?",
             "UPDATE match_lineups SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_player_stats SET match_id = ? WHERE match_id = ?",
             "UPDATE match_detail_polls SET match_id = ? WHERE match_id = ?",
             "UPDATE source_conflicts SET match_id = ? WHERE match_id = ?",
             "UPDATE external_ids SET canonical_id = ? WHERE kind = 'match' AND canonical_id = ?",
@@ -424,6 +425,15 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
     sqlx::query(
         "UPDATE match_lineups SET match_id = ?1 WHERE match_id = ?2
          AND NOT EXISTS (SELECT 1 FROM match_lineups WHERE match_id = ?1)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    // Keep the canonical series totals as a unit if both Matches have stats.
+    sqlx::query(
+        "UPDATE match_player_stats SET match_id = ?1 WHERE match_id = ?2
+         AND NOT EXISTS (SELECT 1 FROM match_player_stats WHERE match_id = ?1)",
     )
     .bind(to)
     .bind(from)

@@ -1,16 +1,16 @@
 //! Seam 1: the MVP Pick part of a Prediction (spec #77, ticket #82).
 //!
-//! A Member may bet on one of the ten players of the Match's announced
+//! A Member may pick one of the ten players of the Match's announced
 //! lineups, from either team, as the Match MVP. It is replaced with the
 //! Prediction, Locks with it, does not hold up the early Reveal, is hidden
-//! like the pick, and is kept (with a warning on the card) when the player
-//! leaves the lineup. Until the scoring ticket (#83) its verdict is pending.
+//! like the winner pick, and is kept (with a warning on the card) when the
+//! player leaves the lineup.
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use kallbet::domain::{EventId, MatchFormat, MatchId, StageKind, TeamId};
 use kallbet::poller;
-use kallbet::ports::{Clock, Lineup, LineupPlayer};
+use kallbet::ports::{Clock, Lineup, LineupPlayer, SeriesPlayerTotal, SourceError};
 use kallbet::testing::{EventSnapshotBuilder, TestApp, TestClient, TestResponse};
 use serde_json::{Value, json};
 
@@ -56,13 +56,30 @@ fn lineup(team: i64, first: i64) -> Lineup {
 /// (Bo3) four hours from now and Vitality vs G2 (Bo1) five; polled once, so
 /// the lineups are not announced yet.
 async fn setup() -> Setup {
+    setup_with_final(false).await
+}
+
+async fn setup_with_final(final_match: bool) -> Setup {
     let app = TestApp::new().await;
     let now = app.clock.now();
     let start = now + Duration::hours(4);
-    app.source.put_event(
-        EventSnapshotBuilder::new(EVENT, "Test Major")
+    let builder = EventSnapshotBuilder::new(EVENT, "Test Major");
+    let builder = if final_match {
+        builder
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_match(NAVI_FAZE, (0, 0), "NAVI", "FaZe", start)
             .stage(StageKind::Swiss, "Stage 1")
-            .swiss_match(NAVI_FAZE, (1, 0, 0), "NAVI", "FaZe", start)
+    } else {
+        builder.stage(StageKind::Swiss, "Stage 1").swiss_match(
+            NAVI_FAZE,
+            (1, 0, 0),
+            "NAVI",
+            "FaZe",
+            start,
+        )
+    };
+    app.source.put_event(
+        builder
             .format(MatchFormat::Bo1)
             .swiss_match(
                 VITALITY_G2,
@@ -487,28 +504,158 @@ async fn mvp_picks_stay_hidden_until_reveal_and_from_a_bot_user_until_hard_lock(
     assert_eq!(pick_of(&card, "alice").unwrap()["mvp_player_id"], 14);
 }
 
-// --- No Points yet ------------------------------------------------------------------
+// --- Scoring -----------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_mvp_verdict_stays_pending_and_earns_nothing_until_scoring_arrives() {
+async fn a_stopped_source_leaves_the_mvp_pending_until_the_collection_window_ends() {
     let s = setup().await;
     s.announce_navi_faze().await;
-    s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    s.predict(
+        &s.alice,
+        NAVI_FAZE,
+        json!({
+            "team_id": NAVI, "mvp_player_id": NAVI_PLAYER, "score": {"team_a": 2, "team_b": 0}
+        }),
+    )
+    .await;
     s.predict(&s.bob, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER + 1))
         .await;
     s.app
         .source
         .finish(EventId(EVENT), MatchId(NAVI_FAZE), "NAVI", (2, 0));
     s.app.clock.advance(Duration::hours(6));
+    s.app
+        .source
+        .fail_match_details_with(SourceError::Stopped("test stop".into()));
     poller::tick(&s.app.state).await;
 
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(card["my_result"], "correct", "{card}");
     assert_eq!(card["my_mvp_result"], "pending");
-    // One Point for the winner; the MVP part is worth nothing yet.
-    assert_eq!(card["my_points"], 1);
+    assert_eq!(card["my_score_result"], "correct");
+    assert_eq!(card["my_points"], 2);
     let revealed = s.card(&s.bob, NAVI_FAZE).await;
     assert_eq!(pick_of(&revealed, "bob").unwrap()["mvp_result"], "pending");
+
+    s.app
+        .clock
+        .advance(Duration::hours(24) - Duration::seconds(1));
+    assert_eq!(
+        s.card(&s.alice, NAVI_FAZE).await["my_mvp_result"],
+        "pending"
+    );
+    s.app.clock.advance(Duration::seconds(1));
+    s.app.source.recover_match_details();
+    let id = MatchId(NAVI_FAZE);
+    let attempts = s.app.source.fetch_match_details_calls(id);
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts);
+    assert_eq!(s.card(&s.alice, NAVI_FAZE).await["my_mvp_result"], "void");
+}
+
+#[tokio::test]
+async fn finished_series_stats_are_retried_and_both_top_players_score() {
+    let s = setup_with_final(true).await;
+    let res = s
+        .alice
+        .put(
+            &format!("/api/leagues/{}/stage-points", s.league),
+            &json!([{ "stage": 1, "points": 3 }]),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text());
+    s.announce_navi_faze().await;
+    s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    s.predict(&s.bob, NAVI_FAZE, mvp(FAZE, FAZE_PLAYER)).await;
+    s.predict(&s.oracle, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER + 1))
+        .await;
+    let id = MatchId(NAVI_FAZE);
+    let attempts = s.app.source.fetch_match_details_calls(id);
+    s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
+    s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 1);
+    s.app.source.put_player_stats(
+        id,
+        Some(
+            [
+                (NAVI, NAVI_PLAYER, 1.25),
+                (FAZE, FAZE_PLAYER, 1.25),
+                (NAVI, NAVI_PLAYER + 1, 1.24),
+            ]
+            .into_iter()
+            .map(|(team, player_id, rating)| SeriesPlayerTotal {
+                team_id: TeamId(team),
+                player_id,
+                nickname: format!("Player {player_id}"),
+                rating,
+                rating_version: "3.0".into(),
+                maps_played: 2,
+            })
+            .collect(),
+        ),
+    );
+    s.app.clock.advance(Duration::minutes(9));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 1);
+    s.app.clock.advance(Duration::minutes(1));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 2);
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(
+        card["mvp"],
+        json!([
+            {"id": NAVI_PLAYER, "nickname": "Player 10", "rating": 1.25},
+            {"id": FAZE_PLAYER, "nickname": "Player 20", "rating": 1.25}
+        ])
+    );
+    assert_eq!(card["my_mvp_result"], "correct");
+    assert_eq!(pick_of(&card, "bob").unwrap()["mvp_result"], "correct");
+    assert_eq!(pick_of(&card, "Oracle").unwrap()["mvp_result"], "wrong");
+    let board = s
+        .alice
+        .get(&format!("/api/leagues/{}/leaderboard", s.league))
+        .await
+        .json();
+    let bob = board["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["nickname"] == "bob")
+        .unwrap();
+    assert_eq!(bob["mvps"], 1);
+    assert_eq!(bob["points"], 3);
+    assert_eq!(bob["playoff_points"], 3);
+    assert_eq!(bob["percent_correct"], 0);
+    assert_eq!(card["my_points"], 6);
+    s.app.clock.advance(Duration::minutes(10));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 2);
+}
+
+#[tokio::test]
+async fn a_picked_player_absent_from_the_series_totals_is_void() {
+    let s = setup().await;
+    s.announce_navi_faze().await;
+    s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    let id = MatchId(NAVI_FAZE);
+    s.app.source.put_player_stats(
+        id,
+        Some(vec![SeriesPlayerTotal {
+            team_id: TeamId(NAVI),
+            player_id: NAVI_PLAYER + 1,
+            nickname: "Stand-in".into(),
+            rating: 1.30,
+            rating_version: "3.0".into(),
+            maps_played: 2,
+        }]),
+    );
+    s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
+    s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(card["my_mvp_result"], "void");
+    assert_eq!(card["my_points"], 1);
 }
 
 #[tokio::test]
@@ -554,11 +701,17 @@ async fn an_archived_league_keeps_its_mvp_picks_read_only() {
     app.clock.advance(Duration::hours(5));
     poller::tick(&app.state).await;
 
+    let card = card_in(&alice, league, 301).await.unwrap();
+    assert_eq!(card["my_mvp_result"], "pending");
+    app.clock.advance(Duration::hours(24));
+    poller::tick(&app.state).await;
+
     let res = put_prediction(&alice, league, 301, &mvp(NAVI, NAVI_PLAYER + 1)).await;
     assert_eq!(res.status, StatusCode::CONFLICT);
     assert_eq!(res.error_code(), "league_archived");
     let card = card_in(&alice, league, 301).await.unwrap();
     assert_eq!(card["my_mvp_player_id"], NAVI_PLAYER, "{card}");
+    assert_eq!(card["my_mvp_result"], "void");
 }
 
 #[tokio::test]

@@ -74,6 +74,7 @@
     "wrong": "Exact Score {{score}}: wrong"
   },
   "mvp": {
+    "matchMvp": "Match MVP",
     "label": "MVP Pick (optional)",
     "disabled": "Pick the MVP",
     "unavailable": "Lineups not announced yet. You can pick the MVP once they are.",

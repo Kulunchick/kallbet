@@ -143,6 +143,21 @@ export function MatchCard({ card, now, saving, onPredict, onScore, onMvp, showMe
         </section>
       )}
 
+      {card.mvp && (
+        <section className="grid gap-1 text-xs" aria-label={t("mvp.matchMvp")}>
+          <h3 className="font-semibold text-mute">{t("mvp.matchMvp")}</h3>
+          <ul className="flex flex-wrap gap-x-3 gap-y-1">
+            {card.mvp.map(({ id, nickname, rating }) => (
+              <li key={id}>
+                {nickname} <span className="tabular-nums text-mute">
+                  {rating.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <RationaleList card={card} />
 
       {hasPreliminaryPick(revealed) && (

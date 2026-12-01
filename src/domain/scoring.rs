@@ -43,6 +43,7 @@ pub struct Pick {
     pub team: TeamId,
     /// The Exact Score, in the Match's team order as stored.
     pub score: Option<MatchScore>,
+    pub mvp_player_id: Option<i64>,
 }
 
 /// The verdict on each part of one Member's (possible) Prediction on one
@@ -52,7 +53,7 @@ pub struct Pick {
 pub struct Judgement {
     pub winner: Verdict,
     pub score: Option<Verdict>,
-    /// The MVP Pick (#82). Pending until the scoring ticket (#83).
+    /// The MVP Pick.
     pub mvp: Verdict,
 }
 
@@ -69,13 +70,20 @@ impl Judgement {
 pub fn judge_prediction(
     game: &Match,
     finished_at: Option<DateTime<Utc>>,
+    stats: &[mvp_pick::PlayerStats],
     pick: Option<&Pick>,
     now: DateTime<Utc>,
 ) -> Judgement {
     Judgement {
         winner: judge(game, pick.map(|p| p.team)),
         score: exact_score::judge(game, finished_at, pick, now),
-        mvp: mvp_pick::judge(game),
+        mvp: mvp_pick::judge(
+            game,
+            finished_at,
+            stats,
+            pick.and_then(|p| p.mvp_player_id),
+            now,
+        ),
     }
 }
 
@@ -100,6 +108,7 @@ pub struct ScoredMatch<'a> {
     pub game: &'a Match,
     /// When the Match was first seen Finished (`SourcedMatch::finished_at`).
     pub finished_at: Option<DateTime<Utc>>,
+    pub stats: &'a [mvp_pick::PlayerStats],
     pub playoffs: bool,
     /// The Stage's Points multiplier.
     pub points: u32,
@@ -121,6 +130,8 @@ pub struct LeaderboardRow {
     pub wrong: u32,
     /// Correct Exact Scores.
     pub exact_scores: u32,
+    /// Correct MVP Picks.
+    pub mvps: u32,
 }
 
 impl LeaderboardRow {
@@ -154,11 +165,17 @@ pub fn leaderboard(
                 correct: 0,
                 wrong: 0,
                 exact_scores: 0,
+                mvps: 0,
             };
             for scored in games {
                 let pick = pick_of(user_id, scored.game.id);
-                let judgement =
-                    judge_prediction(scored.game, scored.finished_at, pick.as_ref(), now);
+                let judgement = judge_prediction(
+                    scored.game,
+                    scored.finished_at,
+                    scored.stats,
+                    pick.as_ref(),
+                    now,
+                );
                 let points = judgement.points() * scored.points;
                 row.points += points;
                 if scored.playoffs {
@@ -172,6 +189,7 @@ pub fn leaderboard(
                 if judgement.score == Some(Verdict::Correct) {
                     row.exact_scores += 1;
                 }
+                row.mvps += judgement.mvp.points();
             }
             row
         })
@@ -271,6 +289,7 @@ mod tests {
             .map(|(game, playoffs)| ScoredMatch {
                 game,
                 finished_at: None,
+                stats: &[],
                 playoffs: *playoffs,
                 points: 1,
             })
@@ -282,6 +301,7 @@ mod tests {
                 .map(|&(_, _, t)| Pick {
                     team: TeamId(t),
                     score: None,
+                    mvp_player_id: None,
                 })
         })
     }
@@ -370,12 +390,14 @@ mod tests {
             ScoredMatch {
                 game: &group,
                 finished_at: None,
+                stats: &[],
                 playoffs: false,
                 points: 1,
             },
             ScoredMatch {
                 game: &playoff,
                 finished_at: None,
+                stats: &[],
                 playoffs: true,
                 points: 2,
             },
@@ -386,6 +408,7 @@ mod tests {
                 team_a: 2,
                 team_b: 1,
             }),
+            mvp_player_id: None,
         };
         let b = leaderboard(&[UserId(1)], &games, DateTime::UNIX_EPOCH, |_, _| {
             Some(exact)

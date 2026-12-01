@@ -72,6 +72,9 @@ export function LeaderboardPage() {
               <th scope="col" className="px-3 py-3 text-right">
                 {t("exactScores")}
               </th>
+              <th scope="col" className="px-3 py-3 text-right">
+                {t("mvps")}
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -112,6 +115,7 @@ export function LeaderboardPage() {
                     {row.percent_correct === null ? "—" : `${row.percent_correct}%`}
                   </td>
                   <td className="px-3 py-3 text-right text-mute">{row.exact_scores}</td>
+                  <td className="px-3 py-3 text-right text-mute">{row.mvps}</td>
                 </tr>
               );
             })}

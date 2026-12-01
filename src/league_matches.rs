@@ -13,10 +13,12 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::domain::effective_match::{self, EventView, LeagueOverrides, SourcedMatch};
 use crate::domain::lock_reveal::{self, MemberSpan, Outcome};
-use crate::domain::scoring::{self, Judgement, Pick};
+use crate::domain::mvp_pick::PlayerStats;
+use crate::domain::scoring::{self, Judgement, Pick, ScoredMatch};
 use crate::domain::{MatchId, StageKind, StageOrdinal, UserId};
 use crate::store::events;
 use crate::store::leagues::{self, League, MemberProfile};
+use crate::store::match_details;
 use crate::store::overrides as store_overrides;
 use crate::store::pickems;
 use crate::store::predictions::{self, Prediction};
@@ -29,6 +31,7 @@ pub struct LeagueMatches {
     pub outcomes: HashMap<MatchId, Outcome>,
     pub edit_windows: HashMap<MatchId, (UserId, DateTime<Utc>)>,
     pub stage_points: HashMap<StageOrdinal, u32>,
+    player_stats: HashMap<MatchId, Vec<PlayerStats>>,
     /// Every Prediction in the League. Never send other Members' ones to a
     /// client before Reveal.
     pub predictions: Vec<Prediction>,
@@ -64,11 +67,29 @@ impl LeagueMatches {
         self.prediction_of(id, user).map(Prediction::pick)
     }
 
+    pub fn player_stats(&self, id: MatchId) -> &[PlayerStats] {
+        self.player_stats.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn scored<'a>(&'a self, game: &'a SourcedMatch) -> ScoredMatch<'a> {
+        ScoredMatch {
+            game: &game.data,
+            finished_at: game.finished_at,
+            stats: self.player_stats(game.data.id),
+            points: self.points_for(game.data.stage),
+            playoffs: self
+                .view
+                .stage(game.data.stage)
+                .is_some_and(|s| s.kind == StageKind::Playoffs),
+        }
+    }
+
     /// Every part of `user`'s (possible) Prediction on `game`, judged now.
     pub fn judge(&self, game: &SourcedMatch, user: UserId) -> Judgement {
         scoring::judge_prediction(
             &game.data,
             game.finished_at,
+            self.player_stats(game.data.id),
             self.pick_of(game.data.id, user).as_ref(),
             self.now,
         )
@@ -203,6 +224,7 @@ pub async fn evaluate_in(
         outcomes,
         edit_windows,
         stage_points: points.into_iter().collect(),
+        player_stats: match_details::stats_for_event(db, league.event_id).await?,
         predictions,
         members,
         profiles: leagues::members(&mut *db, league.id).await?,

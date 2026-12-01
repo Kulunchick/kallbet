@@ -73,8 +73,12 @@ An optional part of a Prediction: the series map score of a Bo3 or Bo5 Match in 
 _Avoid_: Correct score, scoreline (in names, the API and the UI)
 
 **MVP Pick**:
-An optional part of a Prediction: one of the ten players of the Match's announced lineups, from either team whichever team the Member picked to win, as the player who will have the highest HLTV Rating over the whole series (the Match MVP). It cannot be made while the lineups are unknown, nor on a Match HLTV does not know (a local id, or one added by hand). If the picked player later leaves the announced lineup the pick is kept and the Match card warns, so the Member can pick someone else while the Match is open. It Locks and is revealed with the winner pick and never holds up the early Reveal. Its verdict stays pending until MVP Picks are scored.
+An optional part of a Prediction: one of the ten players of the Match's announced lineups, from either team, chosen as the Match MVP. It cannot be made while the lineups are unknown, nor on a Match HLTV does not know (a local id, or one added by hand). If the picked player later leaves the announced lineup the pick is kept and the Match card warns, so the Member can pick someone else while the Match is open. It Locks and is revealed with the winner pick and never holds up the early Reveal.
 _Avoid_: Player bet, MVP bet (in names, the API and the UI)
+
+**Match MVP**
+
+Every player who played at least one map and shares the highest HLTV Rating over the whole series, at the precision HLTV shows.
 
 **Rationale**:
 An optional structured explanation attached to a Prediction, in practice by a Bot User: the estimated win probability of the picked team, a short summary in one or more interface languages, verified adjustment factors with evidence links, and whether the pick goes against the market favourite. It is replaced with the Prediction and shown only with it, so it is hidden until Reveal (from a Bot User, until Hard Lock).
@@ -104,7 +108,7 @@ A single forecast within a Pick'em (e.g. "Team X goes 3-0").
 ### Scoring
 
 **Point**:
-One unit of score: one for each correct winner pick, each correct Exact Score and each correct Pick. Match Points and Pick'em Points are tallied separately.
+One unit of score, earned for each correct winner pick, Exact Score, MVP Pick or Pick. Match Points and Pick'em Points are tallied separately.
 
 **Leaderboard**:
 The ranking of a League's Members by Match Points, with Playoff Points shown alongside; equal Points share a place.
