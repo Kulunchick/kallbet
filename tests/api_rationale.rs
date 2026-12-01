@@ -300,6 +300,7 @@ async fn a_rationale_accepts_the_bounds_and_a_single_language() {
     let s = setup().await;
     let minimal = json!({
         "p_win": 1.0,
+        "p_score": 1.0,
         "override_market": false,
         "preliminary": false,
         "summary": { "uk": "Лише українською." },
@@ -340,6 +341,9 @@ async fn a_malformed_rationale_is_rejected_and_nothing_changes() {
     };
     let factor = |kind: &str, url: &str| json!([{ "kind": kind, "evidence_url": url }]);
     let cases = [
+        ("p_score above 1", valid.clone().tap_insert("p_score", json!(1.01))),
+        ("p_score below 0", valid.clone().tap_insert("p_score", json!(-0.01))),
+        ("p_score a string", valid.clone().tap_insert("p_score", json!("0.6"))),
         ("p_win above 1", with("/p_win", json!(1.01))),
         ("p_win below 0", with("/p_win", json!(-0.01))),
         ("p_win a string", with("/p_win", json!("0.6"))),

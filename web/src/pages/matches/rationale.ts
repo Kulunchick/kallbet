@@ -20,6 +20,7 @@ export type FactorKind = (typeof FACTOR_KINDS)[number];
 export type Rationale = {
   /** Estimated win probability of the picked team, 0..1. */
   p_win: number;
+  p_score?: number;
   /** The pick goes against the market favourite. */
   override_market: boolean;
   /** The author's own draft flag: an early analysis. */

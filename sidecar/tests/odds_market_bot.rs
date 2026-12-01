@@ -132,6 +132,7 @@ async fn market_bot_submits_the_polymarket_favourite_when_pinnacle_is_rate_limit
         view["stages"][0]["groups"][0]["matches"][0]["my_prediction"],
         2
     );
+    assert_eq!(view["stages"][0]["groups"][0]["matches"][0]["my_score"], json!({"team_a": 0, "team_b": 2}));
     let predictions = sidecar.audit.submissions().await.unwrap();
     assert!((predictions[0].rationale["p_win"].as_f64().unwrap() - 0.545).abs() < 1e-12);
     assert_eq!(predictions[0].rationale["preliminary"], false);
