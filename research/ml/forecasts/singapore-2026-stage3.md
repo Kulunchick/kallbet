@@ -229,3 +229,151 @@ P(row team beats column team) in BO3, lgbm-ext / anchor. BO1 and all sets are in
 - Swiss: `kbml/swiss_gpu.py` (torch 2.15.0+cu132 on cuda (NVIDIA GeForce RTX 3060 Laptop GPU)), 5,000,000 runs per set, seed 33, from the actual round-1 pairs, Buchholz-and-seed pairing of rounds 2–5 with the sidecar's rematch-avoiding tables and Liquipedia's initial seeds, every Match BO3.
 - Slips (Pick'em: two 3–0, two 0–3, six advance; one Point per correct Pick, advance correct only on 3–1 / 3–2): strategy A = exact expected-points optimum; strategy B = best-improving swap search for P(≥5) from A and 8 seeded random slips (`pickem_forecast.analyse`). In-sample estimates; a better B slip the local search did not reach can exist.
 
+## League slips (after the Pick'em closed)
+
+Made 2026-12-01T22:11:55.070250Z at git `1315931c1b2e3a748a23e410706de079f34f30d6`, after the League's Stage 3 Pick'em closed and every slip was revealed to all Members (the operator shared them; the forecast above was made before any slip was read). Live use, not the Holdout evaluation.
+
+- Probabilities: the forecast's own arrays (`forecasts/data/stage3-pairwise-2026-12-01T172610Z.json.gz`, cutoff 2026-12-01T17:26:10Z). Stage 3 listing `forecasts/data/panda-22475-matches-live-2026-12-01T220929Z.json.gz` (latest change 2026-12-01T15:42:51Z): **0 finished Matches** to condition on — none, so these are the forecast's own runs.
+- 5,000,000 runs per set (seed 33), all slips scored on the same runs. Scoring as `src/domain/pickem.rs::score_swiss`: one Point per correct Pick (3–0 and 0–3 exact; advance = advanced with at least one loss); no five-correct rule in KallBet's Pick'em (five is only the research target). Stage 3 Points add to the Pick'em table before Stage 3; P(1st) splits ties equally; rank is the competition rank of `rank` there (equal Points share a place: 1, 1, 3).
+- Every team in the ten slips is a Stage 3 team (1win = 1WIN, NIP = Ninjas in Pyjamas, NAVI = Natus Vincere, BetBoom = BetBoom Team, Falcons = Team Falcons, FUT = FUT Esports, Aurora = Aurora Gaming).
+
+### Under lgbm-ext (the research primary)
+
+| Member | Before | 3–0 | Advance | 0–3 | P(≥5) | P(≥6) | Expected correct | P(1st overall) | P(sole 1st) | Expected rank |
+|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|
+| Sasha Lavrynov | 8 | Vitality, FURIA | MOUZ, Spirit, Team Falcons, FUT Esports, G2, Natus Vincere | Legacy, Nemiga | 23.9% | 8.0% | 3.55 | 21.2% | 14.1% | 3.36 |
+| Shelest | 8 | MOUZ, Vitality | FURIA, Aurora Gaming, Spirit, BetBoom Team, Team Falcons, FUT Esports | Astralis, Nemiga | 29.3% | 11.6% | 3.78 | 17.5% | 8.5% | 2.64 |
+| Andronov Danylo | 9 | 1WIN, Nemiga | FURIA, Aurora Gaming, G2, NIP, Astralis, 100 Thieves | Vitality, Spirit | 1.3% | 0.1% | 2.09 | 15.9% | 10.8% | 4.17 |
+| Mykola Krasovskyi | 8 | MOUZ, Vitality | FURIA, Spirit, BetBoom Team, Team Falcons, FUT Esports, Natus Vincere | Legacy, Astralis | 29.2% | 11.3% | 3.76 | 14.4% | 5.0% | 2.66 |
+| Anime KaChan | 8 | MOUZ, Vitality | FURIA, Spirit, BetBoom Team, FUT Esports, G2, Natus Vincere | Legacy, 1WIN | 24.4% | 8.3% | 3.57 | 12.8% | 5.6% | 3.07 |
+| AI Kabanchyk (bot) | 7 | MOUZ, FURIA | Vitality, Aurora Gaming, Spirit, BetBoom Team, Team Falcons, FUT Esports | NIP, 100 Thieves | 34.5% | 14.7% | 3.95 | 11.1% | 6.2% | 4.29 |
+| Volodymyr Stobalovych | 7 | MOUZ, FURIA | Vitality, Aurora Gaming, Spirit, BetBoom Team, Team Falcons, FUT Esports | Legacy, Astralis | 31.9% | 12.6% | 3.87 | 5.3% | 1.8% | 4.46 |
+| art3mk4 | 7 | MOUZ, Vitality | FURIA, Aurora Gaming, Spirit, BetBoom Team, FUT Esports, NIP | Legacy, 1WIN | 24.9% | 8.9% | 3.57 | 1.8% | 0.4% | 5.30 |
+| blessed | 5 | MOUZ, Vitality | FURIA, Spirit, Team Falcons, FUT Esports, G2, Natus Vincere | Legacy, Nemiga | 23.7% | 8.0% | 3.54 | 0.0% | 0.0% | 8.89 |
+| Nikita | 5 | MOUZ, FURIA | Vitality, Aurora Gaming, Spirit, BetBoom Team, Team Falcons, G2 | Legacy, Astralis | 29.6% | 11.4% | 3.76 | 0.0% | 0.0% | 8.54 |
+
+### Every probability set
+
+Cells: P(≥5) / expected correct / P(1st overall) / expected rank.
+
+| Member | lgbm-ext | logreg-ext | ensemble | Anchor |
+|---|---:|---:|---:|---:|
+| Sasha Lavrynov | 23.9% / 3.55 / 21.2% / 3.36 | 24.9% / 3.59 / 23.4% / 3.17 | 24.5% / 3.57 / 22.3% / 3.27 | 22.8% / 3.64 / 9.5% / 4.77 |
+| Shelest | 29.3% / 3.78 / 17.5% / 2.64 | 24.3% / 3.58 / 13.5% / 2.90 | 26.9% / 3.68 / 15.5% / 2.77 | 73.5% / 5.42 / 40.8% / 1.80 |
+| Andronov Danylo | 1.3% / 2.09 / 15.9% / 4.17 | 1.5% / 2.11 / 17.5% / 4.02 | 1.4% / 2.10 / 16.7% / 4.09 | 0.0% / 1.66 / 1.2% / 6.59 |
+| Mykola Krasovskyi | 29.2% / 3.76 / 14.4% / 2.66 | 29.8% / 3.79 / 16.9% / 2.46 | 29.6% / 3.78 / 15.6% / 2.56 | 55.4% / 4.73 / 8.4% / 2.81 |
+| Anime KaChan | 24.4% / 3.57 / 12.8% / 3.07 | 24.5% / 3.58 / 13.1% / 2.93 | 24.5% / 3.58 / 13.0% / 3.00 | 39.5% / 4.14 / 6.1% / 3.72 |
+| AI Kabanchyk (bot) | 34.5% / 3.95 / 11.1% / 4.29 | 28.3% / 3.71 / 8.8% / 4.61 | 31.5% / 3.84 / 9.9% / 4.45 | 79.7% / 5.67 / 24.7% / 3.02 |
+| Volodymyr Stobalovych | 31.9% / 3.87 / 5.3% / 4.46 | 28.7% / 3.75 / 5.0% / 4.53 | 30.4% / 3.81 / 5.2% / 4.49 | 70.3% / 5.17 / 7.9% / 3.94 |
+| art3mk4 | 24.9% / 3.57 / 1.8% / 5.30 | 23.1% / 3.50 / 1.7% / 5.32 | 24.1% / 3.54 / 1.8% / 5.31 | 51.9% / 4.64 / 1.4% / 4.81 |
+| blessed | 23.7% / 3.54 / 0.0% / 8.89 | 24.1% / 3.56 / 0.0% / 8.78 | 23.9% / 3.55 / 0.0% / 8.83 | 36.8% / 4.03 / 0.0% / 9.20 |
+| Nikita | 29.6% / 3.76 / 0.0% / 8.54 | 25.9% / 3.61 / 0.0% / 8.66 | 27.8% / 3.69 / 0.0% / 8.60 | 60.4% / 4.85 / 0.0% / 7.94 |
+
+P(≥6) per set: Sasha Lavrynov 8.0%/8.6%/8.3%/7.2%; Shelest 11.6%/8.8%/10.2%/46.3%; Andronov Danylo 0.1%/0.2%/0.2%/0.0%; Mykola Krasovskyi 11.3%/11.5%/11.4%/30.3%; Anime KaChan 8.3%/8.3%/8.4%/17.2%; AI Kabanchyk (bot) 14.7%/10.9%/12.8%/55.7%; Volodymyr Stobalovych 12.6%/10.6%/11.6%/38.7%; art3mk4 8.9%/7.9%/8.5%/28.1%; blessed 8.0%/8.2%/8.2%/14.8%; Nikita 11.4%/9.3%/10.4%/30.0% (order: lgbm-ext, logreg-ext, ensemble, Anchor).
+
+### Per pick
+
+Probability each pick comes true (advance = 3–1 or 3–2).
+
+| Member | Pick | Team | lgbm-ext | logreg-ext | ensemble | Anchor |
+|---|---|---|---:|---:|---:|---:|
+| Sasha Lavrynov | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| Sasha Lavrynov | 3–0 | FURIA | 30.7% | 30.0% | 30.4% | 40.2% |
+| Sasha Lavrynov | advance | MOUZ | 50.7% | 52.8% | 51.7% | 38.5% |
+| Sasha Lavrynov | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Sasha Lavrynov | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| Sasha Lavrynov | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| Sasha Lavrynov | advance | G2 | 30.7% | 28.0% | 29.3% | 17.6% |
+| Sasha Lavrynov | advance | Natus Vincere | 37.9% | 43.5% | 40.8% | 11.0% |
+| Sasha Lavrynov | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| Sasha Lavrynov | 0–3 | Nemiga | 14.1% | 11.6% | 12.8% | 12.7% |
+| Shelest | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| Shelest | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| Shelest | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| Shelest | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| Shelest | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Shelest | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| Shelest | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| Shelest | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| Shelest | 0–3 | Astralis | 23.2% | 21.7% | 22.5% | 29.5% |
+| Shelest | 0–3 | Nemiga | 14.1% | 11.6% | 12.8% | 12.7% |
+| Andronov Danylo | 3–0 | 1WIN | 3.4% | 4.6% | 4.0% | 0.1% |
+| Andronov Danylo | 3–0 | Nemiga | 6.0% | 8.6% | 7.2% | 0.2% |
+| Andronov Danylo | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| Andronov Danylo | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| Andronov Danylo | advance | G2 | 30.7% | 28.0% | 29.3% | 17.6% |
+| Andronov Danylo | advance | NIP | 22.8% | 25.7% | 24.2% | 7.8% |
+| Andronov Danylo | advance | Astralis | 24.4% | 26.4% | 25.4% | 9.0% |
+| Andronov Danylo | advance | 100 Thieves | 19.3% | 23.3% | 21.2% | 2.9% |
+| Andronov Danylo | 0–3 | Vitality | 2.9% | 2.9% | 2.9% | 0.0% |
+| Andronov Danylo | 0–3 | Spirit | 2.8% | 3.3% | 3.0% | 0.1% |
+| Mykola Krasovskyi | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| Mykola Krasovskyi | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| Mykola Krasovskyi | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| Mykola Krasovskyi | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Mykola Krasovskyi | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| Mykola Krasovskyi | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| Mykola Krasovskyi | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| Mykola Krasovskyi | advance | Natus Vincere | 37.9% | 43.5% | 40.8% | 11.0% |
+| Mykola Krasovskyi | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| Mykola Krasovskyi | 0–3 | Astralis | 23.2% | 21.7% | 22.5% | 29.5% |
+| Anime KaChan | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| Anime KaChan | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| Anime KaChan | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| Anime KaChan | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Anime KaChan | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| Anime KaChan | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| Anime KaChan | advance | G2 | 30.7% | 28.0% | 29.3% | 17.6% |
+| Anime KaChan | advance | Natus Vincere | 37.9% | 43.5% | 40.8% | 11.0% |
+| Anime KaChan | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| Anime KaChan | 0–3 | 1WIN | 22.5% | 18.7% | 20.6% | 21.2% |
+| AI Kabanchyk (bot) | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| AI Kabanchyk (bot) | 3–0 | FURIA | 30.7% | 30.0% | 30.4% | 40.2% |
+| AI Kabanchyk (bot) | advance | Vitality | 50.2% | 50.1% | 50.1% | 49.5% |
+| AI Kabanchyk (bot) | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| AI Kabanchyk (bot) | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| AI Kabanchyk (bot) | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| AI Kabanchyk (bot) | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| AI Kabanchyk (bot) | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| AI Kabanchyk (bot) | 0–3 | NIP | 23.7% | 21.7% | 22.7% | 32.1% |
+| AI Kabanchyk (bot) | 0–3 | 100 Thieves | 28.3% | 23.9% | 26.1% | 50.8% |
+| Volodymyr Stobalovych | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| Volodymyr Stobalovych | 3–0 | FURIA | 30.7% | 30.0% | 30.4% | 40.2% |
+| Volodymyr Stobalovych | advance | Vitality | 50.2% | 50.1% | 50.1% | 49.5% |
+| Volodymyr Stobalovych | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| Volodymyr Stobalovych | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Volodymyr Stobalovych | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| Volodymyr Stobalovych | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| Volodymyr Stobalovych | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| Volodymyr Stobalovych | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| Volodymyr Stobalovych | 0–3 | Astralis | 23.2% | 21.7% | 22.5% | 29.5% |
+| art3mk4 | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| art3mk4 | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| art3mk4 | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| art3mk4 | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| art3mk4 | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| art3mk4 | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| art3mk4 | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| art3mk4 | advance | NIP | 22.8% | 25.7% | 24.2% | 7.8% |
+| art3mk4 | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| art3mk4 | 0–3 | 1WIN | 22.5% | 18.7% | 20.6% | 21.2% |
+| blessed | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| blessed | 3–0 | Vitality | 27.9% | 28.2% | 28.1% | 48.4% |
+| blessed | advance | FURIA | 50.5% | 50.4% | 50.4% | 57.1% |
+| blessed | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| blessed | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| blessed | advance | FUT Esports | 41.4% | 41.4% | 41.4% | 50.0% |
+| blessed | advance | G2 | 30.7% | 28.0% | 29.3% | 17.6% |
+| blessed | advance | Natus Vincere | 37.9% | 43.5% | 40.8% | 11.0% |
+| blessed | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| blessed | 0–3 | Nemiga | 14.1% | 11.6% | 12.8% | 12.7% |
+| Nikita | 3–0 | MOUZ | 30.0% | 29.2% | 29.6% | 60.5% |
+| Nikita | 3–0 | FURIA | 30.7% | 30.0% | 30.4% | 40.2% |
+| Nikita | advance | Vitality | 50.2% | 50.1% | 50.1% | 49.5% |
+| Nikita | advance | Aurora Gaming | 46.0% | 37.7% | 42.1% | 71.0% |
+| Nikita | advance | Spirit | 51.9% | 50.3% | 51.1% | 73.4% |
+| Nikita | advance | BetBoom Team | 43.8% | 40.8% | 42.3% | 71.2% |
+| Nikita | advance | Team Falcons | 49.1% | 46.4% | 47.8% | 67.8% |
+| Nikita | advance | G2 | 30.7% | 28.0% | 29.3% | 17.6% |
+| Nikita | 0–3 | Legacy | 20.6% | 27.2% | 23.9% | 4.0% |
+| Nikita | 0–3 | Astralis | 23.2% | 21.7% | 22.5% | 29.5% |
