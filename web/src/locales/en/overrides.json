@@ -20,6 +20,7 @@
   "describe": {
     "scheduled_start": "start time set to {{time}}",
     "winner": "{{team}} set as the winner",
+    "winnerScore": "{{team}} set as the winner, {{score}}",
     "void": "marked Void",
     "teams": "teams set to {{a}} vs {{b}}",
     "hidden": "hidden",
@@ -44,6 +45,8 @@
     "choose": "Choose…",
     "start": "Start time (your time zone)",
     "winner": "Winner",
+    "score": "Map score (optional)",
+    "noScore": "Not set",
     "teamA": "Team A",
     "teamB": "Team B",
     "teamsHint": "Predictions for a team that no longer plays this Match stop counting; those Members can predict again while it is open.",

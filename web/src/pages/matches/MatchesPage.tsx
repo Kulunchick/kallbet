@@ -11,6 +11,7 @@ import { getMatches, predict, type MatchCard as Card, type MatchesView, type Tea
 import { currentStage, nextLockAt, nextUnpicked, orderMatchGroups, stripModel, undoTarget } from "./layout";
 import { LoadFailed, MatchesSkeleton, NoMatches, RefreshFailed } from "./MatchesStates";
 import { NextUpStrip } from "./NextUpStrip";
+import type { Score } from "./parts";
 import { PickToast, type PickToastData } from "./PickToast";
 import { StageSection } from "./StageSection";
 import { useNow } from "./time";
@@ -87,8 +88,9 @@ export function MatchesPage() {
     setSaving((pending) => new Set(pending).add(match));
     setError(null);
     try {
+      // A new winner pick clears the Exact Score (it was in the other team's favour).
       await predict(league, match, team.id, true);
-      setView((v) => v && withPrediction(v, match, team.id));
+      setView((v) => v && withPrediction(v, match, team.id, null));
       setToast({
         id: Date.now(),
         text: tPicks(undo ? "toast.restored" : "toast.saved", { team: team.name }),
@@ -107,6 +109,29 @@ export function MatchesPage() {
         next.delete(match);
         return next;
       });
+    }
+  }
+
+  /** Sets or clears my Exact Score, keeping my winner pick. */
+  async function onScore(match: number, score: Score | null) {
+    const card = latest.current.cards.find((c) => c.id === match);
+    if (!card || card.my_prediction === null || latest.current.saving.has(match)) return;
+    const team = card.my_prediction;
+    latest.current.saving = new Set(latest.current.saving).add(match);
+    setSaving((pending) => new Set(pending).add(match));
+    setError(null);
+    try {
+      await predict(league, match, team, true, score);
+      setView((v) => v && withPrediction(v, match, team, score));
+    } catch (e) {
+      setError({ match, error: e });
+    } finally {
+      setSaving((pending) => {
+        const next = new Set(pending);
+        next.delete(match);
+        return next;
+      });
+      reload();
     }
   }
 
@@ -146,6 +171,7 @@ export function MatchesPage() {
         now={now}
         saving={saving.has(card.id)}
         onPredict={(team) => void onPredict(card.id, team)}
+        onScore={(score) => void onScore(card.id, score)}
         showMeta={isAdmin}
       />
       {error?.match === card.id && (
@@ -180,14 +206,14 @@ export function MatchesPage() {
   );
 }
 
-function withPrediction(view: MatchesView, match: number, team: number): MatchesView {
+function withPrediction(view: MatchesView, match: number, team: number, score: Score | null): MatchesView {
   return {
     ...view,
     stages: view.stages.map((stage) => ({
       ...stage,
       groups: stage.groups.map((group) => ({
         ...group,
-        matches: group.matches.map((m) => (m.id === match ? { ...m, my_prediction: team } : m)),
+        matches: group.matches.map((m) => (m.id === match ? { ...m, my_prediction: team, my_score: score } : m)),
       })),
     })),
   };

@@ -4,6 +4,7 @@
 //! Vocabulary follows `GLOSSARY.md`.
 
 pub mod effective_match;
+pub mod exact_score;
 pub mod ids;
 pub mod language;
 pub mod league;

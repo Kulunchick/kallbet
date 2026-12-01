@@ -6,7 +6,10 @@
 //!   and the hidden Matches.
 //! - `POST /api/leagues/{id}/matches/{match_id}/overrides` (admins) with
 //!   `{"field": "scheduled_start", "scheduled_start": ts}`,
-//!   `{"field": "result", "winner": team_id}`, `{"field": "result", "void": true}`,
+//!   `{"field": "result", "winner": team_id, "score"?: {team_a, team_b}}`
+//!   (#79: the map score, in the Match's team order, in the winner's
+//!   favour and possible for the format, else `override_invalid`),
+//!   `{"field": "result", "void": true}`,
 //!   `{"field": "teams", "team_a": id, "team_b": id}` or `{"field": "hidden"}`
 //!   → 201 [`EntryView`]. A newer Override of the same field replaces the
 //!   older one; the history keeps both.
@@ -40,10 +43,10 @@ use crate::api::matches::TeamView;
 use crate::auth::session::CurrentUser;
 use crate::db;
 use crate::domain::effective_match::EventView;
+use crate::domain::exact_score;
 use crate::domain::{
-    DataSourceKind, LeagueId, Match, MatchFormat, MatchId, MatchPlacement, MatchStatus, StageKind,
-    StageOrdinal,
-    TeamId, UserId,
+    DataSourceKind, LeagueId, Match, MatchFormat, MatchId, MatchPlacement, MatchScore, MatchStatus,
+    StageKind, StageOrdinal, TeamId, UserId,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::league_matches;
@@ -104,6 +107,8 @@ pub struct EntryView {
     /// The value set (`null` fields are not part of this Override).
     pub scheduled_start: Option<DateTime<Utc>>,
     pub winner: Option<TeamView>,
+    /// #79: the map score a result Override sets, in the Match's team order.
+    pub score: Option<MatchScore>,
     /// A result Override that makes the Match Void.
     pub void: bool,
     pub team_a: Option<TeamView>,
@@ -157,6 +162,7 @@ fn entry_view(view: &EventView, entry: &Entry) -> EntryView {
         cleared: entry.cleared,
         scheduled_start: entry.scheduled_start,
         winner: entry.winner.map(|t| team_view(view, t)),
+        score: entry.score,
         void: has_value && entry.field == Field::Result && entry.winner.is_none(),
         team_a: entry.team_a.map(|t| team_view(view, t)),
         team_b: entry.team_b.map(|t| team_view(view, t)),
@@ -209,6 +215,8 @@ enum Body {
         winner: Option<TeamId>,
         #[serde(default)]
         void: bool,
+        #[serde(default)]
+        score: Option<MatchScore>,
     },
     Teams {
         team_a: TeamId,
@@ -301,17 +309,31 @@ fn new_entry(view: &EventView, game: &Match, body: Body) -> ApiResult<(Field, Ne
                 ..NewEntry::default()
             },
         ),
-        Body::Result { winner, void } => {
+        Body::Result {
+            winner,
+            void,
+            score,
+        } => {
             match (winner, void) {
                 (Some(team), false) if game.teams().contains(&Some(team)) => {}
                 (Some(_), false) => return Err(ApiError::unprocessable("team_not_in_match")),
                 (None, true) => {}
                 _ => return Err(ApiError::unprocessable("override_invalid")),
             }
+            // A map score must be a final score of the format won by the
+            // winner; a Void result has none.
+            if let Some(score) = score {
+                let valid =
+                    winner.is_some_and(|team| exact_score::validate(game, team, score).is_ok());
+                if !valid {
+                    return Err(ApiError::unprocessable("override_invalid"));
+                }
+            }
             (
                 Field::Result,
                 NewEntry {
                     winner,
+                    score,
                     ..NewEntry::default()
                 },
             )
@@ -496,15 +518,15 @@ async fn warnings(
         .into_iter()
         .map(|c| -> ApiResult<Conflict> {
             Ok(Conflict {
-            match_id: c.match_id,
-            game: view
-                .match_by_id(c.match_id)
-                .map(|m| match_ref(&view, &m.data)),
-            kept_source: source_kind(&c.kept_source)?,
-            kept_winner: c.kept_winner.map(|t| team_view(&view, t)),
-            other_source: source_kind(&c.other_source)?,
-            other_winner: c.other_winner.map(|t| team_view(&view, t)),
-            detected_at: c.detected_at,
+                match_id: c.match_id,
+                game: view
+                    .match_by_id(c.match_id)
+                    .map(|m| match_ref(&view, &m.data)),
+                kept_source: source_kind(&c.kept_source)?,
+                kept_winner: c.kept_winner.map(|t| team_view(&view, t)),
+                other_source: source_kind(&c.other_source)?,
+                other_winner: c.other_winner.map(|t| team_view(&view, t)),
+                detected_at: c.detected_at,
             })
         })
         .collect::<ApiResult<_>>()?;

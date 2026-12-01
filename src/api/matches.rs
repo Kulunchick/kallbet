@@ -7,6 +7,11 @@
 //! Reveal, everyone's Predictions (#6); #7 adds the Points of the caller's
 //! Prediction. Never put another Member's Prediction in it before Reveal.
 //!
+//! Optional parts of a Prediction (#77; the Exact Score of #79) ride on it:
+//! the caller's own in `my_<part>` and `my_<part>_result`, other Members' in
+//! the revealed Prediction as `<part>` and `<part>_result`, built only in
+//! [`predictions_view`]. A part a Match does not offer has a `null` result.
+//!
 //! A Bot User is shown another view of the same Match (ADR-0003's
 //! amendment): to it the Match is open until Hard Lock, and until then it is
 //! shown no revealed Prediction, even after the humans' early Reveal. It can
@@ -22,9 +27,11 @@ use serde::Serialize;
 
 use crate::api::leagues::require_member;
 use crate::auth::session::CurrentUser;
+use crate::domain::effective_match::SourcedMatch;
+use crate::domain::exact_score;
 use crate::domain::lock_reveal::Outcome;
 use crate::domain::rationale::Rationale;
-use crate::domain::scoring::{self, Verdict};
+use crate::domain::scoring::Verdict;
 use crate::domain::{
     DataSourceKind, Event, LeagueId, MatchFormat, MatchId, MatchPlacement, MatchScore, MatchStatus,
     StageKind, StageOrdinal, TeamId, User, UserId,
@@ -32,6 +39,7 @@ use crate::domain::{
 use crate::error::ApiResult;
 use crate::league_matches::{self, LeagueMatches};
 use crate::state::AppState;
+use crate::store::predictions::Prediction;
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/leagues/{id}/matches", get(list))
@@ -180,20 +188,32 @@ pub struct RevealedPrediction {
     /// #23: the Prediction's Rationale, if it has one. Shown only here, with
     /// the revealed Prediction, so it is hidden exactly as the pick is.
     pub rationale: Option<Rationale>,
+    /// #79: the Exact Score, as the Match's sides show it; `null` without one.
+    pub score: Option<MatchScore>,
+    /// How the Exact Score scored (`pending` until decided); `null` on a
+    /// Match that offers none (a Bo1).
+    pub score_result: Option<Verdict>,
+}
+
+/// A Prediction's Exact Score as `game`'s current sides show it.
+fn score_of(game: &SourcedMatch, prediction: &Prediction) -> Option<MatchScore> {
+    prediction
+        .score
+        .map(|score| exact_score::oriented(&game.data, prediction.team_id, score))
 }
 
 /// What `viewer` may see of the Predictions of a Match. A Bot User is shown
 /// the revealed ones only from Hard Lock on (`blind` until then).
 fn predictions_view(
     matches: &LeagueMatches,
-    game: MatchId,
+    game: &SourcedMatch,
     outcome: &Outcome,
     viewer: &User,
 ) -> PredictionsView {
     let made: Vec<_> = matches
         .predictions
         .iter()
-        .filter(|p| p.match_id == game && outcome.eligible.contains(&p.user_id))
+        .filter(|p| p.match_id == game.data.id && outcome.eligible.contains(&p.user_id))
         .collect();
     let blind = viewer.is_bot && !outcome.is_hard_locked();
     let revealed = (outcome.is_revealed() && !blind).then(|| {
@@ -208,6 +228,8 @@ fn predictions_view(
                     is_bot: member.is_bot,
                     preliminary: member.is_bot && !outcome.is_hard_locked(),
                     rationale: p.rationale.clone(),
+                    score: score_of(game, p),
+                    score_result: matches.judge(game, p.user_id).score,
                 })
             })
             .collect()
@@ -241,11 +263,17 @@ pub struct MatchCard {
     pub lock: LockView,
     /// The team the caller picked, if any.
     pub my_prediction: Option<TeamId>,
+    /// #79: the caller's Exact Score, as the Match's sides show it.
+    pub my_score: Option<MatchScore>,
     /// #6: "N of M predicted" and, once revealed, everyone's Predictions.
     pub predictions: PredictionsView,
-    /// #7: how my Prediction scored: `pending` until the result is in, then
+    /// #7: how my winner pick scored: `pending` until the result is in, then
     /// `correct`, `wrong`, `missing` or `void`.
     pub my_result: Verdict,
+    /// #79: how my Exact Score scored, the same way; `null` on a Match that
+    /// offers none (a Bo1).
+    pub my_score_result: Option<Verdict>,
+    /// Every correct part's Point, times the Stage's Points multiplier.
     pub my_points: u32,
     /// Data freshness: where the data came from and when it was fetched.
     /// `null` for a Match a League Admin added by hand (#13).
@@ -307,10 +335,8 @@ pub fn view_for(
             let key = GroupKey::of(game.placement);
             let added = matches.overrides.is_added(game.id);
             let outcome = matches.outcome(game.id).cloned().unwrap_or_default();
-            let verdict = scoring::judge(
-                game,
-                matches.prediction_of(game.id, viewer.id).map(|p| p.team_id),
-            );
+            let judgement = matches.judge(m, viewer.id);
+            let mine = matches.prediction_of(game.id, viewer.id);
             groups
                 .entry((key.order(), key))
                 .or_default()
@@ -340,12 +366,12 @@ pub fn view_for(
                     } else {
                         LockView::of_human(matches, game.id, &outcome, viewer.id)
                     },
-                    my_prediction: matches
-                        .prediction_of(game.id, viewer.id)
-                        .map(|p| p.team_id),
-                    predictions: predictions_view(matches, game.id, &outcome, viewer),
-                    my_result: verdict,
-                    my_points: verdict.points() * matches.points_for(game.stage),
+                    my_prediction: mine.map(|p| p.team_id),
+                    my_score: mine.and_then(|p| score_of(m, p)),
+                    predictions: predictions_view(matches, m, &outcome, viewer),
+                    my_result: judgement.winner,
+                    my_score_result: judgement.score,
+                    my_points: judgement.points() * matches.points_for(game.stage),
                     source: (!added).then_some(m.source),
                     updated_at: m.updated_at,
                     overridden: matches.overrides.of(game.id).fields(),

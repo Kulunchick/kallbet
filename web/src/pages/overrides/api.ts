@@ -1,5 +1,6 @@
 import { api } from "../../api/client";
 import type { MatchStatus, StageKind, TeamRef } from "../matches/api";
+import type { Score } from "../matches/parts";
 
 export type Field = "scheduled_start" | "result" | "teams" | "hidden" | "added";
 
@@ -22,6 +23,8 @@ export type Entry = {
   cleared: boolean;
   scheduled_start: string | null;
   winner: TeamRef | null;
+  /** The map score a result Override set (#79), in the Match's team order. */
+  score: Score | null;
   void: boolean;
   team_a: TeamRef | null;
   team_b: TeamRef | null;
@@ -58,7 +61,7 @@ export type Warnings = {
 
 export type OverrideBody =
   | { field: "scheduled_start"; scheduled_start: string }
-  | { field: "result"; winner: number }
+  | { field: "result"; winner: number; score?: Score }
   | { field: "result"; void: true }
   | { field: "teams"; team_a: number; team_b: number }
   | { field: "hidden" };

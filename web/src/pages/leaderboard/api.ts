@@ -11,6 +11,8 @@ export type LeaderboardRow = {
   playoff_points: number;
   /** `null` until a decided, non-Void Match has been predicted. */
   percent_correct: number | null;
+  /** Correct Exact Scores (#79). */
+  exact_scores: number;
 };
 
 export type Leaderboard = { rows: LeaderboardRow[] };

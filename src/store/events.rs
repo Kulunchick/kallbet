@@ -53,7 +53,9 @@ pub async fn upsert(db: &SqlitePool, event: &Event) -> Result<(), sqlx::Error> {
 /// previous one; each Event is upserted too.
 pub async fn save_list(db: &SqlitePool, listed: &[Event]) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM event_list").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM event_list")
+        .execute(&mut *tx)
+        .await?;
     for (position, event) in listed.iter().enumerate() {
         sqlx::query(
             "INSERT INTO events (id, name, starts_at, ends_at) VALUES (?, ?, ?, ?) \
@@ -134,7 +136,8 @@ pub async fn record_poll(db: &SqlitePool, key: &str, at: DateTime<Utc>) -> Resul
 /// Stores everything in one Event snapshot: the Event, its Stages, teams and
 /// Matches. Matches are inserted or updated, never deleted. `now` becomes the
 /// Matches' `updated_at`, and the `actual_start` of a Match first seen live
-/// (or finished) when the Data Source does not report one.
+/// (or finished) when the Data Source does not report one, and the
+/// `finished_at` of a Match first seen Finished (cleared once it is not).
 pub async fn save_snapshot(
     db: &mut SqliteConnection,
     snapshot: &EventSnapshot,
@@ -189,8 +192,8 @@ pub async fn save_snapshot(
             "INSERT INTO matches (id, event_id, stage_ordinal, placement_kind, swiss_round, \
                swiss_wins, swiss_losses, playoff_rounds_before_final, playoff_slot, team_a, \
                team_b, format, scheduled_start, actual_start, status, winner, score_a, score_b, \
-               source, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, ?), ?, ?, ?, ?, ?, ?) \
+               source, updated_at, finished_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, ?), ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (id) DO UPDATE SET \
                event_id = excluded.event_id, stage_ordinal = excluded.stage_ordinal, \
                placement_kind = excluded.placement_kind, swiss_round = excluded.swiss_round, \
@@ -202,7 +205,9 @@ pub async fn save_snapshot(
                actual_start = COALESCE(?, matches.actual_start, excluded.actual_start), \
                status = excluded.status, winner = excluded.winner, \
                score_a = excluded.score_a, score_b = excluded.score_b, \
-               source = excluded.source, updated_at = excluded.updated_at",
+               source = excluded.source, updated_at = excluded.updated_at, \
+               finished_at = CASE WHEN excluded.status = 'finished' \
+                 THEN COALESCE(matches.finished_at, excluded.finished_at) END",
         )
         .bind(m.id)
         .bind(event.id)
@@ -225,6 +230,7 @@ pub async fn save_snapshot(
         .bind(score.map(|s| s.team_b))
         .bind(snapshot.source.code())
         .bind(now)
+        .bind((m.status == MatchStatus::Finished).then_some(now))
         .bind(m.actual_start)
         .execute(&mut *tx)
         .await?;
@@ -251,7 +257,12 @@ async fn move_stage_data(
     .await?;
     let mut moves: std::collections::BTreeMap<u8, Option<u8>> = Default::default();
     for (id, old) in stored {
-        let Some(new) = snapshot.matches.iter().find(|m| m.id == id).map(|m| m.stage.0) else {
+        let Some(new) = snapshot
+            .matches
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.stage.0)
+        else {
             continue;
         };
         let entry = moves.entry(old).or_insert(Some(new));
@@ -271,7 +282,9 @@ async fn move_stage_data(
     }
 
     const PARKED: i64 = 1000;
-    sqlx::query("PRAGMA defer_foreign_keys = ON").execute(&mut *db).await?;
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *db)
+        .await?;
     let tables = [
         "pickems WHERE league_id IN (SELECT id FROM leagues WHERE event_id = ?2)",
         "picks WHERE league_id IN (SELECT id FROM leagues WHERE event_id = ?2)",
@@ -279,8 +292,12 @@ async fn move_stage_data(
         "matches WHERE event_id = ?2 AND league_id IS NOT NULL",
     ];
     // Two steps (park, then place), so swapped ordinals never collide.
-    let park = moves.iter().map(|&(old, _)| (i64::from(old), i64::from(old) + PARKED));
-    let place = moves.iter().map(|&(old, new)| (i64::from(old) + PARKED, i64::from(new)));
+    let park = moves
+        .iter()
+        .map(|&(old, _)| (i64::from(old), i64::from(old) + PARKED));
+    let place = moves
+        .iter()
+        .map(|&(old, new)| (i64::from(old) + PARKED, i64::from(new)));
     for (old, new) in park.chain(place) {
         for table in tables {
             let (name, filter) = table.split_once(" WHERE ").expect("table filter");
@@ -337,7 +354,7 @@ pub async fn base_view(
     let rows: Vec<MatchRow> = sqlx::query_as(
         "SELECT id, stage_ordinal, placement_kind, swiss_round, swiss_wins, swiss_losses, \
            playoff_rounds_before_final, playoff_slot, team_a, team_b, format, scheduled_start, \
-           actual_start, status, winner, score_a, score_b, source, updated_at \
+           actual_start, status, winner, score_a, score_b, source, updated_at, finished_at \
          FROM matches WHERE event_id = ? AND league_id IS NULL ORDER BY id",
     )
     .bind(id)
@@ -362,7 +379,7 @@ pub async fn added_matches<'e>(
     let rows: Vec<MatchRow> = sqlx::query_as(
         "SELECT id, stage_ordinal, placement_kind, swiss_round, swiss_wins, swiss_losses, \
            playoff_rounds_before_final, playoff_slot, team_a, team_b, format, scheduled_start, \
-           actual_start, status, winner, score_a, score_b, source, updated_at \
+           actual_start, status, winner, score_a, score_b, source, updated_at, finished_at \
          FROM matches WHERE league_id = ? ORDER BY id",
     )
     .bind(league)
@@ -430,6 +447,7 @@ struct MatchRow {
     score_b: Option<u8>,
     source: String,
     updated_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
 }
 
 impl From<MatchRow> for SourcedMatch {
@@ -466,6 +484,7 @@ impl From<MatchRow> for SourcedMatch {
             },
             source: DataSourceKind::from_code(&row.source).unwrap_or(DataSourceKind::Hltv),
             updated_at: row.updated_at,
+            finished_at: row.finished_at,
         }
     }
 }

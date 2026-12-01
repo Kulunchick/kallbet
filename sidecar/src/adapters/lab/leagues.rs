@@ -236,7 +236,6 @@ pub async fn report(lab: &Lab, seed: u64, trials: usize) -> Result<String> {
     Ok(out)
 }
 
-
 // ---------------------------------------------------------------- DP catch-up (ticket #73)
 
 use crate::catchup::{self, Calibration, CatchUpConfig, Input, MatchTypes, Situation};
@@ -341,12 +340,7 @@ fn simulate_dp(
 /// has no calibrated probability yet (the forecaster, ticket #72), so the DP's
 /// input is the raw anchor: `cfg.allow_raw_anchor` must say so, otherwise the
 /// DP is refused as in the live sidecar, and the report says that.
-pub async fn dp_report(
-    lab: &Lab,
-    seed: u64,
-    trials: usize,
-    cfg: &CatchUpConfig,
-) -> Result<String> {
+pub async fn dp_report(lab: &Lab, seed: u64, trials: usize, cfg: &CatchUpConfig) -> Result<String> {
     if trials == 0 {
         return Err("league experiment needs at least one trial".into());
     }
@@ -394,7 +388,11 @@ pub async fn dp_report(
     );
     for (label, model, noise) in [
         ("Favourite follower (10% noise)", Model::Follower(0.1), 0.1),
-        ("Favourite follower (25% noise)", Model::Follower(0.25), 0.25),
+        (
+            "Favourite follower (25% noise)",
+            Model::Follower(0.25),
+            0.25,
+        ),
         ("Market only", Model::Market, 0.0),
     ] {
         writeln!(
@@ -522,21 +520,25 @@ mod tests {
             .iter()
             .map(|game| scoring::ScoredMatch {
                 game,
+                finished_at: None,
                 playoffs: false,
                 points: 1,
             })
             .collect();
+        let users = [UserId(0), UserId(1), UserId(2)];
         for policy in 0..2 {
             let board =
-                scoring::leaderboard(&[UserId(0), UserId(1), UserId(2)], &scored, |user, m| {
-                    if user != UserId(0) {
-                        return Some(TeamId(20));
-                    }
-                    match m.0 {
-                        1 => None,
-                        2 if policy == 1 => Some(TeamId(20)),
-                        _ => Some(TeamId(10)),
-                    }
+                scoring::leaderboard(&users, &scored, chrono::DateTime::UNIX_EPOCH, |user, m| {
+                    let team = if user != UserId(0) {
+                        Some(TeamId(20))
+                    } else {
+                        match m.0 {
+                            1 => None,
+                            2 if policy == 1 => Some(TeamId(20)),
+                            _ => Some(TeamId(10)),
+                        }
+                    };
+                    team.map(|team| scoring::Pick { team, score: None })
                 });
             let bot = board.iter().find(|r| r.user_id == UserId(0)).unwrap();
             assert_eq!(
