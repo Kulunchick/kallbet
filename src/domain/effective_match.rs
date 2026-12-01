@@ -28,6 +28,9 @@ pub struct SourcedMatch {
     /// `result` Override made it Finished); `None` while it is not. An
     /// optional part of a Prediction waits for its data from here (#79).
     pub finished_at: Option<DateTime<Utc>>,
+    /// Match MVP set by a `result` Override in this League (#84); `None`
+    /// means HLTV's series ratings apply.
+    pub mvp_override: Option<i64>,
 }
 
 /// One Event's tournament data as one League sees it (or, before
@@ -60,11 +63,13 @@ impl EventView {
 /// A result set by Override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultOverride {
-    /// The Match is Finished and `team` won, with this map score if set
-    /// (#79; in favour of `team`, `domain::exact_score::validate`).
+    /// The Match is Finished and `team` won, with this map score (#79; in
+    /// favour of `team`, `domain::exact_score::validate`) and Match MVP (#84;
+    /// a player of the Match's lineups, `domain::mvp_pick::validate`) if set.
     Winner {
         team: TeamId,
         score: Option<MatchScore>,
+        mvp_player_id: Option<i64>,
     },
     /// The Match is Void (counts for nothing).
     Void,
@@ -191,7 +196,7 @@ pub fn apply(base: &Match, overrides: &MatchOverrides) -> Match {
     match overrides.result {
         // A winner must play the Match: a result Override whose winner a
         // later teams Override (or source update) took out is not applied.
-        Some(ResultOverride::Winner { team, score }) if game.teams().contains(&Some(team)) => {
+        Some(ResultOverride::Winner { team, score, .. }) if game.teams().contains(&Some(team)) => {
             if let Some(score) = score {
                 game.score = Some(exact_score::oriented(&game, team, score));
             } else if game.winner != Some(team) || game.status != MatchStatus::Finished {
@@ -245,6 +250,16 @@ pub fn with_hidden(base: EventView, overrides: &LeagueOverrides) -> EventView {
         {
             m.finished_at = m.finished_at.or(o.result_at);
         }
+        m.mvp_override = match o.result {
+            Some(ResultOverride::Winner {
+                team,
+                mvp_player_id,
+                ..
+            }) if m.data.status == MatchStatus::Finished && m.data.winner == Some(team) => {
+                mvp_player_id
+            }
+            _ => None,
+        };
     }
     view.matches.sort_by_key(|m| m.data.id);
     view

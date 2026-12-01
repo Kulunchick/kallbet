@@ -46,7 +46,7 @@ export type MatchCard = {
   team_b: TeamRef | null;
   /** The announced lineups of the Match's teams (#81); `null` until known. */
   lineups: Lineups | null;
-  mvp: { id: number; nickname: string; rating: number }[] | null;
+  mvp: { id: number; nickname: string; rating: number | null }[] | null;
   format: "bo1" | "bo3" | "bo5";
   /** Slot within its Playoffs round (`null` outside the Playoffs). */
   bracket_slot: number | null;

@@ -66,11 +66,13 @@ pub fn left_lineup(lineup: Option<&[i64]>, player: i64) -> bool {
     !lineup.is_some_and(|ids| ids.contains(&player))
 }
 
-/// Judge an MVP Pick against the series totals, when available.
+/// Judge an MVP Pick against a League's `result` Override MVP (when set),
+/// otherwise HLTV's series totals.
 pub fn judge(
     game: &Match,
     finished_at: Option<DateTime<Utc>>,
     stats: &[PlayerStats],
+    mvp_override: Option<i64>,
     picked: Option<i64>,
     now: DateTime<Utc>,
 ) -> Verdict {
@@ -83,6 +85,13 @@ pub fn judge(
     let Some(picked) = picked else {
         return Verdict::Missing;
     };
+    if let Some(mvp) = mvp_override {
+        return if picked == mvp {
+            Verdict::Correct
+        } else {
+            Verdict::Wrong
+        };
+    }
     match top_rating(stats) {
         Some(best) => match stats.iter().find(|p| p.id == picked && p.maps_played > 0) {
             Some(player) if player.rating == best => Verdict::Correct,
@@ -162,11 +171,57 @@ mod tests {
             },
         ];
         let now = DateTime::UNIX_EPOCH;
-        assert_eq!(judge(&game, Some(now), &stats, Some(1), now), Verdict::Void);
         assert_eq!(
-            judge(&game, Some(now), &stats, Some(2), now),
+            judge(&game, Some(now), &stats, None, Some(1), now),
+            Verdict::Void
+        );
+        assert_eq!(
+            judge(&game, Some(now), &stats, None, Some(2), now),
             Verdict::Correct
         );
-        assert_eq!(judge(&game, Some(now), &stats, None, now), Verdict::Missing);
+        assert_eq!(
+            judge(&game, Some(now), &stats, None, None, now),
+            Verdict::Missing
+        );
+    }
+
+    #[test]
+    fn an_mvp_override_decides_without_hltv_stats_and_wins_over_them() {
+        let finished = game(MatchStatus::Finished, Some(TeamId(10)));
+        let now = DateTime::UNIX_EPOCH;
+        // Without HLTV stats, the Override decides immediately.
+        assert_eq!(
+            judge(&finished, Some(now), &[], Some(5), Some(5), now),
+            Verdict::Correct
+        );
+        assert_eq!(
+            judge(&finished, Some(now), &[], Some(5), Some(6), now),
+            Verdict::Wrong
+        );
+        assert_eq!(
+            judge(&finished, Some(now), &[], Some(5), None, now),
+            Verdict::Missing
+        );
+        // With HLTV stats naming another player, the Override still wins.
+        let stats = [PlayerStats {
+            id: 6,
+            nickname: "Other".into(),
+            rating: 1.40,
+            maps_played: 2,
+        }];
+        assert_eq!(
+            judge(&finished, Some(now), &stats, Some(5), Some(5), now),
+            Verdict::Correct
+        );
+        assert_eq!(
+            judge(&finished, Some(now), &stats, Some(5), Some(6), now),
+            Verdict::Wrong
+        );
+        // A Void Match is always Void.
+        let void_game = game(MatchStatus::Cancelled, None);
+        assert_eq!(
+            judge(&void_game, Some(now), &stats, Some(5), Some(5), now),
+            Verdict::Void
+        );
     }
 }

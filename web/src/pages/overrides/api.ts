@@ -25,6 +25,9 @@ export type Entry = {
   winner: TeamRef | null;
   /** The map score a result Override set (#79), in the Match's team order. */
   score: Score | null;
+  /** The Match MVP a result Override set (#84), an HLTV player id and nickname. */
+  mvp_player_id: number | null;
+  mvp_nickname: string | null;
   void: boolean;
   team_a: TeamRef | null;
   team_b: TeamRef | null;
@@ -61,7 +64,7 @@ export type Warnings = {
 
 export type OverrideBody =
   | { field: "scheduled_start"; scheduled_start: string }
-  | { field: "result"; winner: number; score?: Score }
+  | { field: "result"; winner: number; score?: Score; mvp_player_id?: number }
   | { field: "result"; void: true }
   | { field: "teams"; team_a: number; team_b: number }
   | { field: "hidden" };
