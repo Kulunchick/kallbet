@@ -105,7 +105,7 @@ async fn bo1_veto_uses_an_earlier_saved_veto_and_never_its_own() {
         std::fs::copy(root.join("backtest").join(name), dir.path().join(name)).unwrap();
     }
     let html =
-        read_file(&root.join("research/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
+        read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
     let record = parse_match_page(
         2394774,
         "https://www.hltv.org/matches/2394774/heroic-vs-sharks-iem-cologne-major-2026-stage-1",
@@ -255,7 +255,7 @@ fn stage_with_raw_page() -> tempfile::TempDir {
     let hltv = dir.path().join("hltv");
     std::fs::create_dir_all(&hltv).unwrap();
     std::fs::copy(
-        root.join("research/hltv-match-2394774-heroic-vs-sharks.html.gz"),
+        root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394774-heroic-vs-sharks.html.gz"),
         hltv.join("hltv-match-2394774-heroic-vs-sharks.html.gz"),
     )
     .unwrap();
@@ -264,7 +264,7 @@ fn stage_with_raw_page() -> tempfile::TempDir {
 
 fn heroic_sharks_record() -> kallbet_ai::adapters::hltv_research::archive::HltvMatchRecord {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let html = read_file(&root.join("research/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
+    let html = read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
     parse_match_page(
         2394774,
         "https://www.hltv.org/matches/2394774/heroic-vs-sharks-iem-cologne-major-2026-stage-1",

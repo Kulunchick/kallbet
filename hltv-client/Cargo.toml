@@ -13,10 +13,12 @@ impersonate = ["dep:wreq", "dep:wreq-util"]
 
 [dependencies]
 async-trait = "0.1.92"
-chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 hex = "0.4.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+scraper = "0.29.0"
+serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
@@ -26,3 +28,4 @@ wreq-util = { version = "3.0.0-rc.14", optional = true, features = ["emulation"]
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+flate2 = "1"

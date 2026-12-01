@@ -24,7 +24,7 @@ fn fixtures() -> std::path::PathBuf {
 }
 
 fn page(name: &str) -> String {
-    String::from_utf8(read_file(&fixtures().join("research").join(name)).unwrap()).unwrap()
+    String::from_utf8(read_file(&fixtures().join(if name.starts_with("hltv-match-") { "../../../hltv-client/tests/fixtures/match" } else { "research" }).join(name)).unwrap()).unwrap()
 }
 
 fn badge(rank: u32, y: i32, m: u32, d: u32) -> Option<RankBadge> {
@@ -66,7 +66,7 @@ fn stage3_with_page() -> tempfile::TempDir {
     std::fs::create_dir_all(&matches).unwrap();
     std::fs::write(dir.path().join("hltv").join("manifest.json"), br#"{"version":1}"#).unwrap();
     std::fs::copy(
-        root.join("research/hltv-match-2394898-vitality-vs-fut.html.gz"),
+        root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394898-vitality-vs-fut.html.gz"),
         matches.join("hltv-match-2394898-vitality-vs-fut.html.gz"),
     )
     .unwrap();

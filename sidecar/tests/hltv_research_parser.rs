@@ -15,7 +15,7 @@ fn fixture_dir() -> &'static Path {
 }
 
 fn read_fixture(name: &str) -> String {
-    let path = fixture_dir().join(name);
+    let path = if name.starts_with("hltv-match-") { Path::new(env!("CARGO_MANIFEST_DIR")).join("../hltv-client/tests/fixtures/match").join(name) } else { fixture_dir().join(name) };
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     if name.ends_with(".gz") {
         let mut out = String::new();

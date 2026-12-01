@@ -38,7 +38,7 @@ use std::{
 use tokio::{net::TcpListener, sync::Notify};
 
 fn fixture(name: &str) -> String {
-    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/research")).join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(if name.starts_with("hltv-match-") { "../hltv-client/tests/fixtures/match" } else { "tests/fixtures/research" }).join(name);
     let raw = std::fs::read(&path).unwrap();
     if name.ends_with(".gz") {
         let mut out = String::new();
