@@ -194,3 +194,45 @@ Each prints a URL; open it in any browser, sign in, paste the code back if asked
 - **Stop for good.** `docker compose --profile sidecar stop sidecar`. The bots stay Members; kick them in the League if they should go.
 - **Backtest.** The retrospective benchmark is a subcommand (`kallbet-ai backtest`, ticket #31).
 - **HLTV collection (ticket #68).** Off unless `SIDECAR_HLTV_ENABLED=true` and the image was built with `KALLBET_AI_FEATURES=hltv-impersonate` ([`deploy.md`](deploy.md), "HLTV impersonation build"). The budget (`SIDECAR_HLTV_DAILY_BUDGET`, 400 requests per UTC day), connections (`SIDECAR_HLTV_CONCURRENCY`, 1) and spacing (`SIDECAR_HLTV_MIN_INTERVAL_SECONDS`, 9, at least 4) are in `sidecar.env`. The first 403, 429 or Cloudflare challenge stops every HLTV request until you clear it, also across restarts; `kallbet-ai health` turns unhealthy meanwhile. Optionally `SIDECAR_ALERT_TELEGRAM_BOT_TOKEN` and `SIDECAR_ALERT_TELEGRAM_CHAT_ID` send a Telegram message when a stop opens and when it is cleared. `kallbet-ai hltv status` shows the stop and today's requests, `kallbet-ai hltv clear-stop --note "<why>"` clears it (in the container: `docker compose --profile sidecar exec sidecar kallbet-ai hltv ...`).
+
+## 6. Where to pick (operator tool)
+
+`kallbet-ai forecast` shows the forecaster's own view of the upcoming Matches: for each PandaScore upcoming Match of the feature store with both teams known, the start (UTC), format, teams, P(team A wins), the pick, the model variant and version, and the fallback reason when the anchor had to decide. It reads only the feature store and the model files: it never reads a Prediction of a League member or a bot, and it does not call KallBet.
+
+```text
+kallbet-ai forecast [--event HLTV_EVENT_ID | --days N] [--variant ensemble|lgbm-ext|logreg-ext]
+                    [--json] [--collect] [--db FILE] [--models DIR] [--tier s|a|b|c]
+```
+
+- **Window.** `--days N` (default 2): Matches starting within N days. `--event ID`: the KallBet Event (HLTV event id). Upcoming rows carry no HLTV id, so the event is mapped to its PandaScore serie through the stored HLTV records of that event that are linked to finished Matches; every upcoming Match of that serie is listed. An event with no linked record yet is refused (use `--days`).
+- **Defaults.** `--db`, `--models`, `--variant` and `--tier` come from `SIDECAR_CONFIG`, from the first `Forecaster` bot (`models`, `variant`, `event_tier`), and the database is `feature_store` or else `audit_file`. Without such a bot the defaults are `ensemble` and tier `s`, and `--models` is required. The models are loaded as the live bot loads them: the newest version that loads.
+- **Forecast.** It runs at cutoff = now, with the Pick'em hook's request (`LiveForecaster::pairwise`: teams by `team_key`, no Match page) and the Event tier that PandaScore lists. When the forecaster cannot predict (no model file, a team with no finished Match in the store, ...), the anchor decides. The anchor is the newest market quote and Valve estimate in the store, blended as the live anchor, and the reason is printed. With neither, there is no pick.
+- **Coin flip.** `near_coin_flip` = max(p, 1 − p) < 55%. This is the catch-up rule: take the underdog there only while behind the League leader.
+- **Exact score.** The most likely scoreline when maps are independent, from the series p (q from p = q²(3 − 2q) for a Bo3 and p = q³(10 − 15q + 6q²) for a Bo5). A Bo3 is always the favourite 2-0. A Bo5 is 3-1 when q < ⅔, else 3-0. A Bo1 has none. Research (`SCORE_MVP.md`, branch `Kulunchick/ml-score-mvp`): 41.4% exact hits on scored S/A Bo3.
+- **MVP.** The best point-in-time form on the predicted winner, with the top 3. The candidates are the team's five in its newest HLTV record of the store. Form is the decayed series rating (half-life 120 days, prior 1.0 with weight 2), with decayed ADR breaking ties. A record counts once its Match finished; an unlinked one counts 12 h after its start. `no lineup data` means the store has no such record of five for the team. Research: 26.0% top-1 and 52.9% top-3 for the model; this simple rule gets 24.8% and 50.1%.
+- **`--collect`** first runs the PandaScore upcoming pass (`PANDASCORE_TOKEN`, forced even if one ran within the hour). It runs the HLTV pass only with `SIDECAR_HLTV_ENABLED=true`, and then through the shared guard (stop rule, daily budget). Otherwise it sends no HLTV request.
+- **Output.** A table by default. `--json` prints stable machine output (`"schema": "kallbet-forecast/1"`, a breaking change bumps the number). `stale` marks a Match that the latest upcoming pass no longer listed, which may mean it moved or was cancelled.
+
+In the container: `docker compose --profile sidecar exec -T sidecar kallbet-ai forecast` (in `/opt/kallbet`).
+
+**On the server it works only after the spec #67 deploy and the feature-store backfill.** It needs the image with `forecast`, the `fs_*` tables backfilled (`kallbet-ai feature-store backfill`, [`deploy.md`](deploy.md)), an upcoming list (`feature-store collect`, or `--collect`) and published models under `/data/forecaster/models`. Before that, it either fails (`unknown command "forecast"`) or prints no Matches, or every Match falls back with its reason.
+
+### From Windows: `scripts/kallbet-picks.ps1`
+
+The script runs the command with `--json` and prints a compact coloured table: time (local time zone), Match, pick with %, `coin flip` flag, score, and MVP (top-3). It works in Windows PowerShell 5.1 and later.
+
+```powershell
+# On the server, over ssh: host, key and known-hosts from parameters or env (never hard-coded or printed)
+$env:KALLBET_SSH_HOST = 'deploy@your-server'
+$env:KALLBET_SSH_KEY = "$HOME\.ssh\kallbet_ed25519"
+$env:KALLBET_SSH_KNOWN_HOSTS = "$HOME\.ssh\kallbet_known_hosts"
+.\scripts\kallbet-picks.ps1                        # next 2 days, the live bot's variant
+.\scripts\kallbet-picks.ps1 -Days 1 -Variant lgbm-ext
+.\scripts\kallbet-picks.ps1 -Event 8040            # one KallBet Event
+.\scripts\kallbet-picks.ps1 -Collect -Json         # refresh the upcoming list, raw JSON
+
+# Locally, against a local sidecar database and models directory
+.\scripts\kallbet-picks.ps1 -Local -DbPath .\sidecar.db -Models .\forecaster\models
+```
+
+On the server it runs `cd /opt/kallbet && docker compose --profile sidecar exec -T sidecar kallbet-ai forecast --json ...` through `ssh -T -o BatchMode=yes`. `-RemoteDir` changes the directory. With a known-hosts file, `StrictHostKeyChecking=yes` is set. `-Local` defaults to `target\release\kallbet-ai.exe` (`-Binary` overrides it), and `-DbPath` / `-Models` default to `KALLBET_SIDECAR_DB` / `KALLBET_MODELS_DIR`.

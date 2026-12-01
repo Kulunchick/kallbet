@@ -140,7 +140,7 @@ async fn counts(store: &SqliteFeatureStore) -> Result<String> {
 /// The HLTV page source of this process: the shared guarded client over the
 /// same SQLite file, when `SIDECAR_HLTV_ENABLED=true` (and the build has the
 /// impersonating transport).
-async fn hltv_source(db: &std::path::Path, clock: Arc<dyn Clock>) -> Result<Option<GuardedPages>> {
+pub(crate) async fn hltv_source(db: &std::path::Path, clock: Arc<dyn Clock>) -> Result<Option<GuardedPages>> {
     let settings = HltvSettings::from_env()?;
     if !settings.enabled {
         info!("SIDECAR_HLTV_ENABLED is not true: HLTV collection skipped");
