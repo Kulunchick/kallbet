@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+# The server image with HLTV Match details (feature `hltv-impersonate`), on
+# glibc (Debian) instead of musl (Alpine). `deploy.sh` uses it whenever
+# KALLBET_SERVER_FEATURES is set; the default `Dockerfile` stays the static
+# musl build without HLTV. Operator decision 2026-12-02: the musl build's HLTV
+# requests met a Cloudflare challenge while the glibc build (the same one the
+# sidecar runs on the host) was served; see docs/deploy.md.
+
+# --- 1. Frontend: web/ -> web/dist -------------------------------------------
+FROM node:22-alpine AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# --- 2. Backend: the kallbet binary with the impersonating HLTV transport ----
+FROM rust:1-bookworm AS build
+ARG KALLBET_SERVER_FEATURES="hltv-impersonate"
+# BoringSSL (btls-sys) needs cmake, a C++ compiler, perl, git and libclang.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake clang libclang-dev perl git g++ make \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+ENV CARGO_PROFILE_RELEASE_STRIP=true
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY sidecar/Cargo.toml sidecar/Cargo.toml
+COPY hltv-client/Cargo.toml hltv-client/Cargo.toml
+RUN mkdir -p src migrations sidecar/src hltv-client/src \
+ && touch sidecar/src/lib.rs hltv-client/src/lib.rs \
+ && echo 'fn main() {}' > src/main.rs \
+ && touch src/lib.rs \
+ && cargo build -p kallbet --release --locked --features "$KALLBET_SERVER_FEATURES" \
+ && rm -rf src
+COPY migrations migrations
+COPY hltv-client/src hltv-client/src
+COPY src src
+RUN touch src/main.rs src/lib.rs hltv-client/src/lib.rs \
+ && cargo build -p kallbet --release --locked --features "$KALLBET_SERVER_FEATURES"
+
+# --- 3. Runtime ----------------------------------------------------------------
+FROM debian:bookworm-slim
+# sqlite3 for backup.sh, wget for the compose healthcheck, libstdc++ for BoringSSL.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates sqlite3 wget libstdc++6 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 kallbet \
+ && useradd --system --uid 10001 --gid kallbet --no-create-home kallbet \
+ && mkdir /data && chown kallbet:kallbet /data
+COPY --from=build /src/target/release/kallbet /usr/local/bin/kallbet
+COPY --from=web /web/dist /app/web
+ENV KALLBET_BIND=0.0.0.0:8095 \
+    KALLBET_WEB_DIR=/app/web \
+    DATABASE_URL=sqlite:///data/kallbet.db
+USER kallbet
+VOLUME /data
+EXPOSE 8095
+CMD ["kallbet"]
