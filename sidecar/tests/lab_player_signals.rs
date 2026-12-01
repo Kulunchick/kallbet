@@ -37,7 +37,7 @@ fn backtest_fixtures() -> PathBuf {
 }
 
 fn research_fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/research")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../hltv-client/tests/fixtures/match")
 }
 
 fn copy_backtest_prefixes(prefixes: &[&str]) -> tempfile::TempDir {

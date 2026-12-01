@@ -34,7 +34,7 @@ const HOUR: i64 = 3_600_000_000;
 
 fn research(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/research")
+        .join(if name.starts_with("hltv-match-") { "../hltv-client/tests/fixtures/match" } else { "tests/fixtures/research" })
         .join(name);
     let raw = std::fs::read(&path).unwrap();
     if name.ends_with(".gz") {
