@@ -730,6 +730,99 @@ async fn a_result_override_sets_the_map_score_until_it_is_removed() {
     assert_eq!(card["my_score_result"], "pending");
 }
 
+/// Spec #77, ticket #80: the score of a `result` Override decides the Exact
+/// Scores and the Leaderboard of its own League only, and removing it brings
+/// the Data Source's score back.
+#[tokio::test]
+async fn a_result_override_score_applies_in_its_league_only_and_its_removal_restores_the_source() {
+    let s = setup().await;
+    // A second League on the same Event, where bob makes the same Prediction.
+    let (other, token) = create_league(&s.bob, "Rivals").await;
+    join(&s.alice, &token).await;
+    for league in [s.league, other] {
+        let body = json!({ "team_id": NAVI, "score": score(2, 1) });
+        let res = put_prediction(&s.bob, league, NAVI_FAZE, &body).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    }
+    // The Data Source says NAVI won 2-0: bob's 2-1 is wrong.
+    s.app
+        .source
+        .finish(EventId(EVENT), MatchId(NAVI_FAZE), "NAVI", (2, 0));
+    s.app.clock.set(s.start + Duration::hours(2));
+    poller::tick(&s.app.state).await;
+    let bob = &s.bob;
+    let bob_in = |league: i64| async move {
+        let card = card_in(bob, league, NAVI_FAZE).await.unwrap();
+        let res = bob.get(&format!("/api/leagues/{league}/leaderboard")).await;
+        let row = res.json()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["nickname"] == "bob")
+            .unwrap()
+            .clone();
+        (
+            card["score"].clone(),
+            card["my_score_result"].clone(),
+            row["points"].clone(),
+            row["exact_scores"].clone(),
+        )
+    };
+    let source = (score(2, 0), json!("wrong"), json!(1), json!(0));
+    assert_eq!(bob_in(s.league).await, source);
+
+    // alice's League says it was 2-1.
+    let res = s
+        .override_result(NAVI_FAZE, json!({ "winner": NAVI, "score": score(2, 1) }))
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    assert_eq!(
+        bob_in(s.league).await,
+        (score(2, 1), json!("correct"), json!(2), json!(1))
+    );
+    // The other League keeps the Data Source's score.
+    assert_eq!(bob_in(other).await, source);
+
+    // Removed: back to the Data Source's score.
+    let res = s
+        .alice
+        .delete(&format!(
+            "/api/leagues/{}/matches/{NAVI_FAZE}/overrides/result",
+            s.league
+        ))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(bob_in(s.league).await, source);
+}
+
+#[tokio::test]
+async fn a_void_result_override_has_no_score() {
+    let s = setup().await;
+    s.predict(
+        &s.bob,
+        NAVI_FAZE,
+        json!({ "team_id": NAVI, "score": score(2, 1) }),
+    )
+    .await;
+    s.app
+        .source
+        .finish(EventId(EVENT), MatchId(NAVI_FAZE), "NAVI", (2, 1));
+    s.app.clock.set(s.start + Duration::hours(2));
+    poller::tick(&s.app.state).await;
+    let res = s.override_result(NAVI_FAZE, json!({ "void": true })).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    let entry = res.json();
+    assert_eq!(
+        (entry["void"].clone(), entry["score"].clone()),
+        (json!(true), Value::Null)
+    );
+    let card = s.card(&s.bob, NAVI_FAZE).await;
+    // The Data Source's score no longer applies: the Match counts for nothing.
+    assert_eq!(card["score"], Value::Null, "{card}");
+    assert_eq!(card["my_score_result"], "void");
+    assert_eq!(card["my_points"], 0);
+}
+
 #[tokio::test]
 async fn a_result_override_with_an_impossible_or_contradicting_score_is_refused() {
     let s = setup().await;
