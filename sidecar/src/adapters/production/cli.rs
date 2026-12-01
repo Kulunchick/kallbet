@@ -8,6 +8,7 @@
 //! kallbet-ai hltv-collect ... offline historical HLTV match collector (ticket #36)
 //! kallbet-ai feature-store ... forecaster feature store: backfill, collectors (ticket #69)
 //! kallbet-ai hltv ...         HLTV stop and budget: status, stops, clear-stop (ticket #68)
+//! kallbet-ai forecast ...     where to pick: the forecaster on the upcoming Matches (operator)
 //! ```
 use super::{
     logging,
@@ -19,7 +20,7 @@ use crate::{adapters::baseline::SystemClock, *};
 use std::process::ExitCode;
 use tracing::{info, warn};
 
-pub const USAGE: &str = "usage: kallbet-ai [run [--once] | health | backtest ... | lab ... | hltv-collect ... | hltv ... | feature-store ...]\n\
+pub const USAGE: &str = "usage: kallbet-ai [run [--once] | health | backtest ... | lab ... | hltv-collect ... | hltv ... | feature-store ... | forecast ...]\n\
 configuration: SIDECAR_CONFIG (JSON file), KALLBET_BOT_SECRET and the SIDECAR_* variables;\n\
 see docs/sidecar.md";
 
@@ -32,6 +33,7 @@ pub enum Command {
     HltvCollect(Vec<String>),
     FeatureStore(Vec<String>),
     Hltv(Vec<String>),
+    Forecast(Vec<String>),
     Help,
 }
 pub fn parse(args: &[String]) -> Result<Command> {
@@ -49,6 +51,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         Some("hltv-collect") => Ok(Command::HltvCollect(args.map(String::from).collect())),
         Some("feature-store") => Ok(Command::FeatureStore(args.map(String::from).collect())),
         Some("hltv") => Ok(Command::Hltv(args.map(String::from).collect())),
+        Some("forecast") => Ok(Command::Forecast(args.map(String::from).collect())),
         Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some(other) => Err(format!("unknown command {other:?}").into()),
     }
@@ -86,6 +89,7 @@ async fn execute(args: Vec<String>, redactor: &Redactor) -> Result<ExitCode> {
             println!("{}", crate::adapters::hltv::cli::run(&args, &SystemClock).await?);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Forecast(args) => forecast(&args, redactor).await,
         Command::Run { once } => run(Settings::from_env()?, once, redactor).await,
     }
 }
@@ -115,6 +119,22 @@ async fn feature_store(args: &[String], redactor: &Redactor) -> Result<ExitCode>
     )?;
     tracing::subscriber::set_global_default(subscriber)?;
     println!("{}", crate::adapters::feature_store::cli::run(args).await?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Where to pick (operator): the forecaster on the upcoming Matches; logs
+/// (warnings only by default, without sqlx's slow-statement notes on a large
+/// store) go to stderr through the redactor, the table or JSON to stdout.
+async fn forecast(args: &[String], redactor: &Redactor) -> Result<ExitCode> {
+    let filter = std::env::var("SIDECAR_LOG").unwrap_or_else(|_| "warn,sqlx=error".into());
+    let subscriber = logging::subscriber(
+        redactor.clone(),
+        stderr_sink(),
+        &filter,
+        super::settings::LogFormat::Text,
+    )?;
+    tracing::subscriber::set_global_default(subscriber)?;
+    println!("{}", crate::adapters::picks::cli::run(args).await?);
     Ok(ExitCode::SUCCESS)
 }
 
