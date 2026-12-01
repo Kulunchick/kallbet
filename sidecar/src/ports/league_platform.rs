@@ -57,12 +57,35 @@ pub struct MatchOutcome {
     pub winner: Option<i64>,
 }
 
+/// An open Match on a League's Match view, as a Bot User sees it.
+#[derive(Clone)]
+pub struct MatchCard {
+    pub game: Match,
+    pub has_pick: bool,
+    pub lineups: Option<MatchLineups>,
+    pub mvp_left_lineup: bool,
+}
+
 #[async_trait::async_trait]
 pub trait LeaguePlatform: Send + Sync {
     async fn login(&self, bot: &BotProfile) -> Result<String>;
     async fn join(&self, token: &str, invite: &str) -> Result<Join>;
     async fn leagues(&self, token: &str) -> Result<Vec<i64>>;
     async fn matches(&self, token: &str, league: i64) -> Result<Vec<(Match, bool)>>;
+    /// Open Matches with their announced lineups and MVP warning state.
+    async fn match_cards(&self, token: &str, league: i64) -> Result<Vec<MatchCard>> {
+        Ok(self
+            .matches(token, league)
+            .await?
+            .into_iter()
+            .map(|(game, has_pick)| MatchCard {
+                game,
+                has_pick,
+                lineups: None,
+                mvp_left_lineup: false,
+            })
+            .collect())
+    }
     async fn submit(&self, token: &str, league: i64, game: i64, pick: &Prediction) -> Result<()>;
     async fn pickem_stages(&self, token: &str, league: i64) -> Result<Vec<StagePickem>> {
         let _ = (token, league);

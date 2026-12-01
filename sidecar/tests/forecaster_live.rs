@@ -451,6 +451,9 @@ impl LeaguePlatform for Scripted {
     async fn matches(&self, token: &str, league: i64) -> Result<Vec<(Match, bool)>> {
         self.inner.matches(token, league).await
     }
+    async fn match_cards(&self, token: &str, league: i64) -> Result<Vec<MatchCard>> {
+        self.inner.match_cards(token, league).await
+    }
     async fn submit(&self, token: &str, league: i64, game: i64, pick: &Prediction) -> Result<()> {
         self.inner.submit(token, league, game, pick).await
     }

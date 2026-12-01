@@ -737,6 +737,7 @@ impl LiveForecaster {
         };
         Ok(Some(Prediction {
             score: None,
+            mvp_player_id: None,
             team_id: team.id,
             rationale: json!({
                 "summary": summary,

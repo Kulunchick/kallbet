@@ -2,7 +2,8 @@ import { useTranslation } from "react-i18next";
 
 import type { MatchCard, RevealedPrediction } from "./api";
 import {
-  externalLink, factorLabelKey, initialOf, rationalePicks, summaryFor, winPercent, winSplit, type Rationale,
+  externalLink, factorLabelKey, initialOf, mvpFormRating, rationalePicks, summaryFor, winPercent,
+  winSplit, type Rationale,
 } from "./rationale";
 
 const CHIP = "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold text-mute";
@@ -40,6 +41,7 @@ function RationalePanel({
   const { t, i18n } = useTranslation(["rationale", "matches"]);
   const split = winSplit(rationale.p_win);
   const scorePercent = rationale.p_score == null ? null : winPercent(rationale.p_score);
+  const mvpForm = mvpFormRating(rationale.mvp_form);
   const summary = summaryFor(rationale.summary, i18n.resolvedLanguage ?? "en");
   const preliminaryNote = t("matches:rationale.preliminary");
   return (
@@ -64,6 +66,7 @@ function RationalePanel({
             </span>
           )}
           {scorePercent !== null && <span className="text-[0.8125rem] text-mute">{t("rationale:scoreChance", { percent: scorePercent })}</span>}
+          {mvpForm !== null && <span className="text-[0.8125rem] text-mute">{t("rationale:mvpForm", { rating: mvpForm })}</span>}
           {(rationale.override_market || pick.preliminary) && (
             <span className="mt-1 flex flex-wrap gap-1.5">
               {rationale.override_market && (

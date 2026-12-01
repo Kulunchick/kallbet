@@ -72,20 +72,34 @@ impl Sidecar {
         };
         // The forecaster's features (#69): only a sidecar with a Forecaster bot
         // opens the store, so the default profile is unchanged.
-        let feature_store: Option<Arc<dyn crate::forecaster::live::FeatureSource>> =
-            if forecasters.is_empty() {
-                None
+        let opened_store = if forecasters.is_empty() {
+            None
+        } else {
+            let path = config.feature_store.as_ref().unwrap_or(&config.audit_file);
+            Some(adapters::feature_store::SqliteFeatureStore::open(path).await?)
+        };
+        let mvp_pool = if let Some(store) = &opened_store {
+            Some(store.pool().clone())
+        } else if let Some(path) = &config.feature_store {
+            if path.exists() {
+                Some(
+                    adapters::feature_store::SqliteFeatureStore::open(path)
+                        .await?
+                        .pool()
+                        .clone(),
+                )
             } else {
-                let path = config.feature_store.as_ref().unwrap_or(&config.audit_file);
-                Some(Arc::new(
-                    adapters::feature_store::SqliteFeatureStore::open(path).await?,
-                ))
-            };
+                None
+            }
+        } else {
+            Some(audit.db.clone())
+        };
         let mut sidecar = Sidecar::new(config.bots, audit, ports);
         sidecar.monitor = Some(monitor);
-        if let Some(store) = feature_store {
-            sidecar.feature_store = store;
+        if let Some(store) = opened_store {
+            sidecar.feature_store = Arc::new(store);
         }
+        sidecar.mvp_pool = mvp_pool;
         sidecar.promotions = promotions;
         sidecar.forecasters = forecasters;
         sidecar.catch_ups = catch_ups;
