@@ -58,6 +58,7 @@ forecaster.
 | DP Catch-up, only with a calibrated probability | the measured League gain | `sidecar/src/catchup.rs`, #73 |
 | Pick'em with the forecaster (200,000 simulations, strategy B) | calibrated P(≥5) | `sidecar/src/adapters/pickem/forecast.rs`, #74 |
 | Monitoring page for the operator (live calibration per model version, collector health) | see drift and stops | `/admin/monitoring`, #75 |
+| "Where to pick" for the operator: `kallbet-ai forecast` and `scripts/kallbet-picks.ps1` (upcoming Matches with the forecaster's pick and %, coin-flip flag, likeliest exact score, MVP top 3) | the findings above as a tool: calibrated %, take the underdog of a coin flip only when behind ([catch-up.md](catch-up.md)), "favourite 2-0" and best-rated-player-on-the-winner ([score-mvp.md](score-mvp.md)) | `sidecar/src/adapters/picks/`, [`docs/sidecar.md`, section 6](../sidecar.md#6-where-to-pick-operator-tool) |
 | Signal Lab (`kallbet-ai lab`) and the `Promoted` policy | the protocol that decides what may go live; only `rating_calibration` and `learned_weights` compute live | spec #33, [signal-lab/README.md](signal-lab/README.md) |
 
 ## Protocol
