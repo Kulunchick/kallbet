@@ -1,4 +1,8 @@
 {
+  "lineups": {
+    "title": "Announced lineups",
+    "team": "{{team}} lineup"
+  },
   "myPrediction": "Your prediction: {{team}}",
   "open": "Matches and Predictions",
   "title": "Matches",

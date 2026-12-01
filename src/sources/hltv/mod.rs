@@ -11,14 +11,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use crate::domain::{Event, EventId, EventSnapshot};
-use crate::ports::{Clock, MatchSource, SourceError};
+use crate::domain::{Event, EventId, EventSnapshot, MatchId};
+use crate::ports::{Clock, MatchDetails, MatchSource, SourceError};
 
 pub mod chrome;
+mod details;
 pub mod logos;
 pub mod parse;
 
 pub use chrome::ChromePages;
+pub(crate) use details::production_guard;
 pub use logos::LogoCache;
 use parse::EventPage;
 
@@ -40,6 +42,7 @@ pub struct HltvSource {
     pages: Arc<dyn PageLoader>,
     clock: Arc<dyn Clock>,
     logos: Option<LogoCache>,
+    details: Option<Arc<hltv_client::GuardedClient>>,
     /// Pages of Stage events HLTV marks as finished: they no longer change.
     finished_stages: Mutex<HashMap<EventId, EventPage>>,
 }
@@ -50,6 +53,7 @@ impl HltvSource {
             pages,
             clock,
             logos: None,
+            details: None,
             finished_stages: Mutex::new(HashMap::new()),
         }
     }
@@ -57,6 +61,12 @@ impl HltvSource {
     /// Downloads the logo of every team it sees into `logos`, once.
     pub fn with_logos(mut self, logos: LogoCache) -> HltvSource {
         self.logos = Some(logos);
+        self
+    }
+
+    /// Adds the guarded client for fetching HLTV Match pages.
+    pub fn with_match_details(mut self, client: Arc<hltv_client::GuardedClient>) -> Self {
+        self.details = Some(client);
         self
     }
 
@@ -86,6 +96,11 @@ impl HltvSource {
 
 #[async_trait]
 impl MatchSource for HltvSource {
+    async fn fetch_match_details(&self, id: MatchId) -> Result<MatchDetails, SourceError> {
+        let client = self.details.as_deref().ok_or(SourceError::NotConfigured)?;
+        details::fetch(client, id, self.clock.as_ref()).await
+    }
+
     async fn list_events(&self) -> Result<Vec<Event>, SourceError> {
         let html = self.pages.load(&format!("{BASE}/events")).await?;
         parse::event_list(&html)

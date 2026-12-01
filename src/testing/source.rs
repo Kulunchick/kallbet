@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::domain::{
     DataSourceKind, Event, EventId, EventSnapshot, Match, MatchId, MatchScore, MatchStatus,
 };
-use crate::ports::{MatchSource, SourceError};
+use crate::ports::{Lineup, MatchDetails, MatchSource, SeriesPlayerTotal, SourceError};
 
 /// A Data Source that says what the test scripted.
 ///
@@ -31,6 +31,9 @@ struct Inner {
     aliases: HashMap<EventId, EventId>,
     list_events_calls: usize,
     fetch_event_calls: HashMap<EventId, usize>,
+    details: HashMap<MatchId, MatchDetails>,
+    details_failure: Option<SourceError>,
+    fetch_match_details_calls: HashMap<MatchId, usize>,
 }
 
 impl ScriptedSource {
@@ -49,6 +52,45 @@ impl ScriptedSource {
 
     pub fn kind(&self) -> DataSourceKind {
         self.kind
+    }
+
+    pub fn put_lineups(&self, id: MatchId, lineups: Vec<Lineup>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .details
+            .entry(id)
+            .or_default()
+            .lineups = lineups;
+    }
+
+    pub fn put_player_stats(&self, id: MatchId, stats: Option<Vec<SeriesPlayerTotal>>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .details
+            .entry(id)
+            .or_default()
+            .player_stats = stats;
+    }
+
+    pub fn fail_match_details_with(&self, error: SourceError) {
+        self.inner.lock().unwrap().details_failure = Some(error);
+    }
+
+    pub fn recover_match_details(&self) {
+        self.inner.lock().unwrap().details_failure = None;
+    }
+
+    /// How many times `fetch_match_details(id)` was called, including failures.
+    pub fn fetch_match_details_calls(&self, id: MatchId) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .fetch_match_details_calls
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Adds or replaces an Event. Its `source` becomes this source's kind.
@@ -184,6 +226,17 @@ impl Default for ScriptedSource {
 
 #[async_trait]
 impl MatchSource for ScriptedSource {
+    async fn fetch_match_details(&self, id: MatchId) -> Result<MatchDetails, SourceError> {
+        if self.kind != DataSourceKind::Hltv {
+            return Err(SourceError::NotConfigured);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        *inner.fetch_match_details_calls.entry(id).or_default() += 1;
+        if let Some(error) = &inner.details_failure {
+            return Err(error.clone());
+        }
+        Ok(inner.details.get(&id).cloned().unwrap_or_default())
+    }
     async fn list_events(&self) -> Result<Vec<Event>, SourceError> {
         let mut inner = self.inner.lock().unwrap();
         inner.list_events_calls += 1;

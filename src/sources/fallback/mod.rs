@@ -22,8 +22,8 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
 use crate::config::Config;
-use crate::domain::{DataSourceKind, Event, EventId, EventSnapshot};
-use crate::ports::{Clock, MatchSource, SourceError};
+use crate::domain::{DataSourceKind, Event, EventId, EventSnapshot, MatchId};
+use crate::ports::{Clock, MatchDetails, MatchSource, SourceError};
 use crate::store::{events, external_ids};
 
 mod breaker;
@@ -191,7 +191,7 @@ impl FallbackSource {
         match &result {
             Ok(_) | Err(SourceError::NotFound) => breaker.succeeded(),
             Err(SourceError::Unavailable(_) | SourceError::Parse(_)) => breaker.failed(now),
-            Err(SourceError::NotConfigured) => breaker.released(),
+            Err(SourceError::NotConfigured | SourceError::Stopped(_)) => breaker.released(),
         }
         result.map_err(|e| match e {
             SourceError::Unavailable(m) => {
@@ -447,6 +447,11 @@ impl FallbackSource {
 
 #[async_trait]
 impl MatchSource for FallbackSource {
+    async fn fetch_match_details(&self, id: MatchId) -> Result<MatchDetails, SourceError> {
+        let primary = self.primary.as_ref().ok_or(SourceError::NotConfigured)?;
+        primary.source.fetch_match_details(id).await
+    }
+
     async fn list_events(&self) -> Result<Vec<Event>, SourceError> {
         let now = self.clock.now();
         let mut errors = Vec::new();

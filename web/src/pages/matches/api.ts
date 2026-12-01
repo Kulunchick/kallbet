@@ -7,6 +7,7 @@ export type MatchStatus = "upcoming" | "live" | "finished" | "cancelled";
 export type StageKind = "swiss" | "playoffs" | "groups";
 
 export type TeamRef = { id: number; name: string };
+export type LineupPlayer = { id: number; nickname: string };
 
 export type RevealedPrediction = {
   user_id: number;
@@ -34,6 +35,7 @@ export type MatchCard = {
   id: number;
   team_a: TeamRef | null;
   team_b: TeamRef | null;
+  lineups: { team_a: LineupPlayer[]; team_b: LineupPlayer[] } | null;
   format: "bo1" | "bo3" | "bo5";
   /** Slot within its Playoffs round (`null` outside the Playoffs). */
   bracket_slot: number | null;

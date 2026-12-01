@@ -83,7 +83,7 @@ HLTV collection on the server (spec #67) goes only through the shared `hltv-clie
 | Binary | Feature | Image |
 |---|---|---|
 | `kallbet-ai` | `hltv-impersonate` (forwards to `hltv-client/impersonate`) | `Dockerfile.sidecar`, build argument `KALLBET_AI_FEATURES=hltv-impersonate` |
-| `kallbet` | `hltv-impersonate` (same forwarding) | not wired into `Dockerfile` yet: the server has no HLTV collector on this client yet |
+| `kallbet` | `hltv-impersonate` (same forwarding) | `KALLBET_SERVER_FEATURES=hltv-impersonate` enables Match details in the server image via `deploy.sh` |
 
 To ship it, set `KALLBET_AI_FEATURES=hltv-impersonate` next to `KALLBET_DEPLOY_SIDECAR=true` in `deploy/deploy.env` (or the shell). `deploy.sh` passes it to `docker build --build-arg`. `docker compose --profile sidecar build` on the server reads the same variable from the shell or `/opt/kallbet/.env`. The binary is still copied to `/opt/kallbet` the usual way: `deploy.sh` streams the `kallbet-ai:<sha>` image over ssh, and compose starts it. Then turn collection on in `sidecar.env` (`SIDECAR_HLTV_ENABLED=true`, budget, concurrency, interval: see `deploy/sidecar/sidecar.env.example`).
 

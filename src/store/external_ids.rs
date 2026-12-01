@@ -321,6 +321,7 @@ pub async fn rekey_team(db: &SqlitePool, from: TeamId, to: TeamId) -> Result<(),
         "UPDATE matches SET team_a = ? WHERE team_a = ?",
         "UPDATE matches SET team_b = ? WHERE team_b = ?",
         "UPDATE matches SET winner = ? WHERE winner = ?",
+        "UPDATE match_lineups SET team_id = ? WHERE team_id = ?",
         "UPDATE predictions SET team_id = ? WHERE team_id = ?",
         "UPDATE picks SET team_id = ? WHERE team_id = ?",
         "UPDATE source_conflicts SET kept_winner = ? WHERE kept_winner = ?",
@@ -386,6 +387,8 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
             "UPDATE predictions SET match_id = ? WHERE match_id = ?",
             "UPDATE prediction_edit_windows SET match_id = ? WHERE match_id = ?",
             "UPDATE match_locks SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_lineups SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_detail_polls SET match_id = ? WHERE match_id = ?",
             "UPDATE source_conflicts SET match_id = ? WHERE match_id = ?",
             "UPDATE external_ids SET canonical_id = ? WHERE kind = 'match' AND canonical_id = ?",
             "UPDATE overrides SET match_id = ? WHERE match_id = ?",
@@ -414,6 +417,21 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
         tx.commit().await?;
         return Ok(true);
     };
+
+    // Keep the canonical lineup as a unit when both Matches have one.
+    sqlx::query(
+        "UPDATE match_lineups SET match_id = ?1 WHERE match_id = ?2
+         AND NOT EXISTS (SELECT 1 FROM match_lineups WHERE match_id = ?1)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE OR IGNORE match_detail_polls SET match_id = ? WHERE match_id = ?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
 
     // Merging into an already-stored Match `to`: if `to` is unsettled and
     // `from` was settled by a fallback, copy `from`'s result onto `to` so

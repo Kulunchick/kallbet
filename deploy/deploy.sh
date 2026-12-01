@@ -8,6 +8,7 @@
 #   KALLBET_DEPLOY_DIR       directory on the server (default /opt/kallbet)
 #   KALLBET_DEPLOY_SSH_OPTS  extra ssh options (optional)
 #   KALLBET_KEEP_IMAGES      kallbet image tags kept for rollback (default 2)
+#   KALLBET_SERVER_FEATURES  Cargo features of kallbet (default none)
 #   KALLBET_DEPLOY_SIDECAR   true: also build, ship and (re)start the optional AI
 #                            sidecar (docs/sidecar.md). It needs sidecar.env and
 #                            sidecar.json on the server, which this script never writes.
@@ -48,7 +49,7 @@ if [ -n "$(git -C "$root" status --porcelain)" ]; then
 fi
 
 echo "==> building kallbet:$tag"
-docker build -t "kallbet:$tag" "$root"
+docker build --build-arg "KALLBET_SERVER_FEATURES=${KALLBET_SERVER_FEATURES:-}" -t "kallbet:$tag" "$root"
 
 if [ "$with_sidecar" = true ]; then
   echo "==> building kallbet-ai:$tag ($ai_target${ai_features:+, features: $ai_features})"

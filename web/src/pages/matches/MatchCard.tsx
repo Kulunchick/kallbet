@@ -105,6 +105,21 @@ export function MatchCard({ card, now, saving, onPredict, showMeta = false }: Pr
         {side(card.team_b, "end")}
       </div>
 
+      {card.lineups && (
+        <section aria-label={t("lineups.title")} className="grid grid-cols-2 gap-3 text-xs">
+          {(["team_a", "team_b"] as const).map((side) => (
+            <div key={side}>
+              <h3 className="mb-1 font-semibold text-mute">
+                {t("lineups.team", { team: card[side]?.name })}
+              </h3>
+              <ul className="flex flex-wrap gap-x-2 gap-y-1">
+                {card.lineups?.[side].map((player) => <li key={player.id}>{player.nickname}</li>)}
+              </ul>
+            </div>
+          ))}
+        </section>
+      )}
+
       <RationaleList card={card} />
 
       {hasPreliminaryPick(revealed) && (
