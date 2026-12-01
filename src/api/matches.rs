@@ -227,6 +227,7 @@ pub struct MatchCard {
     /// `null` while the team is still to be decided.
     pub team_a: Option<TeamView>,
     pub team_b: Option<TeamView>,
+    pub lineups: Option<MatchLineups>,
     pub format: MatchFormat,
     /// A Playoffs Match's slot within its round (its group's
     /// `rounds_before_final`): the winners of slots 2n and 2n+1 meet in slot
@@ -256,18 +257,31 @@ pub struct MatchCard {
     pub added_by_hand: bool,
 }
 
+#[derive(Serialize)]
+pub struct MatchLineups {
+    pub team_a: Vec<crate::ports::LineupPlayer>,
+    pub team_b: Vec<crate::ports::LineupPlayer>,
+}
+
 async fn list(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<LeagueId>,
 ) -> ApiResult<Json<MatchesView>> {
     let (league, _) = require_member(&state, &user, id).await?;
-    let matches = league_matches::evaluate(&state.db, &league, state.clock.now()).await?;
-    Ok(Json(view_for(&matches, &user)))
+    let mut tx = crate::db::begin_write(&state.db).await?;
+    let matches = league_matches::evaluate_in(&mut tx, &league, state.clock.now()).await?;
+    let lineups = crate::store::match_details::lineups_for_event(&mut tx, league.event_id).await?;
+    tx.commit().await?;
+    Ok(Json(view_for(&matches, &user, &lineups)))
 }
 
 /// Builds the Matches view of `viewer`: a human Member's, or a Bot User's.
-pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
+pub fn view_for(
+    matches: &LeagueMatches,
+    viewer: &User,
+    lineups: &crate::store::match_details::EventLineups,
+) -> MatchesView {
     let view = &matches.view;
     let team = |id: Option<TeamId>| {
         id.map(|id| TeamView {
@@ -304,6 +318,13 @@ pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
                     id: game.id,
                     team_a: team(game.team_a),
                     team_b: team(game.team_b),
+                    lineups: (|| {
+                        let teams = lineups.get(&game.id)?;
+                        Some(MatchLineups {
+                            team_a: teams.get(&game.team_a?)?.clone(),
+                            team_b: teams.get(&game.team_b?)?.clone(),
+                        })
+                    })(),
                     format: game.format,
                     bracket_slot: match game.placement {
                         MatchPlacement::Playoffs { slot, .. } => Some(slot),

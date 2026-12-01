@@ -8,6 +8,9 @@ pub mod notifier;
 pub mod telegram;
 
 pub use clock::{Clock, SystemClock};
-pub use match_source::{MatchSource, SourceError, UnconfiguredSource};
+pub use match_source::{
+    Lineup, LineupPlayer, MatchDetails, MatchSource, SeriesPlayerTotal, SourceError,
+    UnconfiguredSource,
+};
 pub use notifier::{Delivery, LogNotifier, Notification, NotificationKind, Notifier, NotifyError};
 pub use telegram::TelegramNotifier;

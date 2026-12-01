@@ -29,6 +29,8 @@ use crate::state::AppState;
 use crate::store::events;
 use crate::store::leagues::{self, League};
 
+pub mod match_details;
+
 pub const EVENT_LIST_EVERY: Duration = Duration::hours(6);
 pub const MATCHES_EVERY: Duration = Duration::minutes(5);
 pub const MATCHES_EVERY_WHEN_HOT: Duration = Duration::minutes(1);
@@ -71,6 +73,7 @@ async fn run(state: &AppState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
         let matches = league_matches::evaluate(&state.db, &league, now).await?;
         after_poll(state, &league, &matches, now).await?;
     }
+    match_details::step(state).await?;
     Ok(())
 }
 
