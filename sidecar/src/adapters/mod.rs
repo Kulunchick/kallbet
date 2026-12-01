@@ -10,5 +10,6 @@ pub mod lab;
 pub mod llm;
 pub mod odds;
 pub mod pickem;
+pub mod picks;
 pub mod production;
 pub mod vrs_files;
