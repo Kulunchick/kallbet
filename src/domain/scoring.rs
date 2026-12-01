@@ -66,11 +66,12 @@ impl Judgement {
 
 /// Judges every part of `pick` on `game` at `now`. `finished_at` is when the
 /// Match was first seen Finished (an optional part may wait for data after
-/// that).
+/// that). `mvp_override` is the League's `result` Override Match MVP, if set.
 pub fn judge_prediction(
     game: &Match,
     finished_at: Option<DateTime<Utc>>,
     stats: &[mvp_pick::PlayerStats],
+    mvp_override: Option<i64>,
     pick: Option<&Pick>,
     now: DateTime<Utc>,
 ) -> Judgement {
@@ -81,6 +82,7 @@ pub fn judge_prediction(
             game,
             finished_at,
             stats,
+            mvp_override,
             pick.and_then(|p| p.mvp_player_id),
             now,
         ),
@@ -109,6 +111,8 @@ pub struct ScoredMatch<'a> {
     /// When the Match was first seen Finished (`SourcedMatch::finished_at`).
     pub finished_at: Option<DateTime<Utc>>,
     pub stats: &'a [mvp_pick::PlayerStats],
+    /// Match MVP set by a `result` Override in this League (#84).
+    pub mvp_override: Option<i64>,
     pub playoffs: bool,
     /// The Stage's Points multiplier.
     pub points: u32,
@@ -173,6 +177,7 @@ pub fn leaderboard(
                     scored.game,
                     scored.finished_at,
                     scored.stats,
+                    scored.mvp_override,
                     pick.as_ref(),
                     now,
                 );
@@ -290,6 +295,7 @@ mod tests {
                 game,
                 finished_at: None,
                 stats: &[],
+                mvp_override: None,
                 playoffs: *playoffs,
                 points: 1,
             })
@@ -391,6 +397,7 @@ mod tests {
                 game: &group,
                 finished_at: None,
                 stats: &[],
+                mvp_override: None,
                 playoffs: false,
                 points: 1,
             },
@@ -398,6 +405,7 @@ mod tests {
                 game: &playoff,
                 finished_at: None,
                 stats: &[],
+                mvp_override: None,
                 playoffs: true,
                 points: 2,
             },

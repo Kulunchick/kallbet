@@ -485,6 +485,7 @@ impl From<MatchRow> for SourcedMatch {
             source: DataSourceKind::from_code(&row.source).unwrap_or(DataSourceKind::Hltv),
             updated_at: row.updated_at,
             finished_at: row.finished_at,
+            mvp_override: None,
         }
     }
 }

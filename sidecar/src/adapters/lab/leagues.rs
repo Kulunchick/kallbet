@@ -522,6 +522,7 @@ mod tests {
                 game,
                 finished_at: None,
                 stats: &[],
+                mvp_override: None,
                 playoffs: false,
                 points: 1,
             })

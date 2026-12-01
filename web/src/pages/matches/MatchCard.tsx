@@ -149,9 +149,15 @@ export function MatchCard({ card, now, saving, onPredict, onScore, onMvp, showMe
           <ul className="flex flex-wrap gap-x-3 gap-y-1">
             {card.mvp.map(({ id, nickname, rating }) => (
               <li key={id}>
-                {nickname} <span className="tabular-nums text-mute">
-                  {rating.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
+                {nickname}
+                {rating !== null && (
+                  <>
+                    {" "}
+                    <span className="tabular-nums text-mute">
+                      {rating.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </>
+                )}
               </li>
             ))}
           </ul>

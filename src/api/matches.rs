@@ -314,7 +314,8 @@ pub struct MatchCard {
 pub struct MatchMvp {
     pub id: i64,
     pub nickname: String,
-    pub rating: f64,
+    /// HLTV series Rating; `null` when set by a `result` Override (#84).
+    pub rating: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -361,6 +362,7 @@ async fn list(
         .predictions
         .iter()
         .filter_map(|p| p.mvp_player_id)
+        .chain(matches.view.matches.iter().filter_map(|m| m.mvp_override))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -406,17 +408,28 @@ pub fn view_for(
             let lineup = MatchLineups::of(game, lineups.get(&game.id));
             let stats = matches.player_stats(game.id);
             let mvp = if game.status == MatchStatus::Finished && !game.is_void() {
-                mvp_pick::top_rating(stats).map(|rating| {
-                    stats
-                        .iter()
-                        .filter(|p| p.maps_played > 0 && p.rating == rating)
-                        .map(|p| MatchMvp {
-                            id: p.id,
-                            nickname: p.nickname.clone(),
-                            rating,
-                        })
-                        .collect()
-                })
+                if let Some(id) = m.mvp_override {
+                    Some(vec![MatchMvp {
+                        id,
+                        nickname: nicknames
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_else(|| id.to_string()),
+                        rating: None,
+                    }])
+                } else {
+                    mvp_pick::top_rating(stats).map(|rating| {
+                        stats
+                            .iter()
+                            .filter(|p| p.maps_played > 0 && p.rating == rating)
+                            .map(|p| MatchMvp {
+                                id: p.id,
+                                nickname: p.nickname.clone(),
+                                rating: Some(rating),
+                            })
+                            .collect()
+                    })
+                }
             } else {
                 None
             };

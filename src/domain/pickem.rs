@@ -595,6 +595,7 @@ mod tests {
             source: DataSourceKind::Hltv,
             updated_at: at(0, 0),
             finished_at: None,
+            mvp_override: None,
         };
         EventView {
             event: Event {

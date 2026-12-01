@@ -76,6 +76,7 @@ impl LeagueMatches {
             game: &game.data,
             finished_at: game.finished_at,
             stats: self.player_stats(game.data.id),
+            mvp_override: game.mvp_override,
             points: self.points_for(game.data.stage),
             playoffs: self
                 .view
@@ -90,6 +91,7 @@ impl LeagueMatches {
             &game.data,
             game.finished_at,
             self.player_stats(game.data.id),
+            game.mvp_override,
             self.pick_of(game.data.id, user).as_ref(),
             self.now,
         )

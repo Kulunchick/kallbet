@@ -26,6 +26,8 @@ pub struct Entry {
     pub winner: Option<TeamId>,
     /// A `result` Override's map score (#79), in the Match's team order.
     pub score: Option<MatchScore>,
+    /// A `result` Override's Match MVP (#84), an HLTV player id.
+    pub mvp_player_id: Option<i64>,
     pub team_a: Option<TeamId>,
     pub team_b: Option<TeamId>,
     /// `None` once the author's account is gone.
@@ -44,6 +46,7 @@ struct Row {
     winner: Option<TeamId>,
     score_a: Option<u8>,
     score_b: Option<u8>,
+    mvp_player_id: Option<i64>,
     team_a: Option<TeamId>,
     team_b: Option<TeamId>,
     author_id: Option<UserId>,
@@ -57,6 +60,7 @@ pub struct NewEntry {
     pub scheduled_start: Option<DateTime<Utc>>,
     pub winner: Option<TeamId>,
     pub score: Option<MatchScore>,
+    pub mvp_player_id: Option<i64>,
     pub team_a: Option<TeamId>,
     pub team_b: Option<TeamId>,
     pub cleared: bool,
@@ -69,7 +73,8 @@ pub async fn history<'e>(
 ) -> Result<Vec<Entry>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT o.id, o.match_id, o.field, o.cleared, o.scheduled_start, o.winner, o.score_a, \
-           o.score_b, o.team_a, o.team_b, o.author_id, u.nickname AS author_nickname, o.created_at \
+           o.score_b, o.mvp_player_id, o.team_a, o.team_b, o.author_id, \
+           u.nickname AS author_nickname, o.created_at \
          FROM overrides o LEFT JOIN users u ON u.id = o.author_id \
          WHERE o.league_id = ? ORDER BY o.id",
     )
@@ -90,6 +95,7 @@ pub async fn history<'e>(
                     (Some(team_a), Some(team_b)) => Some(MatchScore { team_a, team_b }),
                     _ => None,
                 },
+                mvp_player_id: r.mvp_player_id,
                 team_a: r.team_a,
                 team_b: r.team_b,
                 author_id: r.author_id,
@@ -112,8 +118,8 @@ pub async fn record<'e>(
 ) -> Result<i64, sqlx::Error> {
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO overrides (league_id, match_id, field, cleared, scheduled_start, winner, \
-           score_a, score_b, team_a, team_b, author_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+           score_a, score_b, mvp_player_id, team_a, team_b, author_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(league)
     .bind(game)
@@ -123,6 +129,7 @@ pub async fn record<'e>(
     .bind(entry.winner)
     .bind(entry.score.map(|s| s.team_a))
     .bind(entry.score.map(|s| s.team_b))
+    .bind(entry.mvp_player_id)
     .bind(entry.team_a)
     .bind(entry.team_b)
     .bind(author)
@@ -152,6 +159,7 @@ pub fn in_force(history: &[Entry]) -> HashMap<MatchId, MatchOverrides> {
                     Some(team) => ResultOverride::Winner {
                         team,
                         score: entry.score,
+                        mvp_player_id: entry.mvp_player_id,
                     },
                     None => ResultOverride::Void,
                 });

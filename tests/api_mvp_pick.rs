@@ -150,6 +150,39 @@ impl Setup {
     fn minutes_before_start(&self, minutes: i64) {
         self.app.clock.set(self.start - Duration::minutes(minutes));
     }
+
+    async fn override_result(&self, game: i64, mut body: Value) -> TestResponse {
+        body["field"] = json!("result");
+        self.alice
+            .post(
+                &format!("/api/leagues/{}/matches/{game}/overrides", self.league),
+                &body,
+            )
+            .await
+    }
+
+    async fn delete_result_override(&self, game: i64) -> TestResponse {
+        self.alice
+            .delete(&format!(
+                "/api/leagues/{}/matches/{game}/overrides/result",
+                self.league
+            ))
+            .await
+    }
+}
+
+async fn leaderboard_row_in(client: &TestClient, league: i64, nickname: &str) -> Value {
+    let res = client
+        .get(&format!("/api/leagues/{league}/leaderboard"))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    res.json()["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["nickname"] == nickname)
+        .unwrap()
+        .clone()
 }
 
 async fn put_prediction(client: &TestClient, league: i64, game: i64, body: &Value) -> TestResponse {
@@ -668,6 +701,323 @@ async fn a_void_match_makes_the_mvp_pick_void() {
     poller::tick(&s.app.state).await;
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(card["my_mvp_result"], "void", "{card}");
+}
+
+// --- Overrides (#84) ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_result_override_sets_the_match_mvp_until_it_is_removed() {
+    let s = setup().await;
+    s.announce_navi_faze().await;
+    s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    s.predict(&s.bob, NAVI_FAZE, mvp(NAVI, FAZE_PLAYER)).await;
+    s.predict(&s.oracle, NAVI_FAZE, json!({ "team_id": NAVI }))
+        .await;
+    // Match finishes on HLTV without series stats yet: MVP Picks stay pending.
+    s.app
+        .source
+        .finish(EventId(EVENT), MatchId(NAVI_FAZE), "NAVI", (2, 1));
+    s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+    assert_eq!(
+        s.card(&s.alice, NAVI_FAZE).await["my_mvp_result"],
+        "pending"
+    );
+
+    // League Admin sets the Match MVP (and score) through a `result` Override.
+    let res = s
+        .override_result(
+            NAVI_FAZE,
+            json!({
+                "winner": NAVI,
+                "score": { "team_a": 2, "team_b": 1 },
+                "mvp_player_id": NAVI_PLAYER,
+            }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    let created = res.json();
+    assert_eq!(created["mvp_player_id"], NAVI_PLAYER, "{created}");
+    assert_eq!(created["mvp_nickname"], "Player 10", "{created}");
+
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(
+        card["mvp"],
+        json!([{ "id": NAVI_PLAYER, "nickname": "Player 10", "rating": null }]),
+        "{card}"
+    );
+    assert_eq!(card["my_mvp_result"], "correct");
+    assert_eq!(card["my_points"], 2);
+    assert_eq!(pick_of(&card, "bob").unwrap()["mvp_result"], "wrong");
+    assert_eq!(pick_of(&card, "Oracle").unwrap()["mvp_result"], "missing");
+
+    let alice_row = leaderboard_row_in(&s.alice, s.league, "alice").await;
+    assert_eq!((alice_row["points"].clone(), alice_row["mvps"].clone()), (json!(2), json!(1)));
+    let bob_row = leaderboard_row_in(&s.alice, s.league, "bob").await;
+    assert_eq!((bob_row["points"].clone(), bob_row["mvps"].clone()), (json!(1), json!(0)));
+
+    // History returns the MVP player and nickname.
+    let history = s
+        .bob
+        .get(&format!("/api/leagues/{}/overrides", s.league))
+        .await
+        .json();
+    let entry = &history["entries"][0];
+    assert_eq!(entry["field"], "result", "{entry}");
+    assert_eq!(entry["mvp_player_id"], NAVI_PLAYER, "{entry}");
+    assert_eq!(entry["mvp_nickname"], "Player 10", "{entry}");
+    assert_eq!(entry["author"]["nickname"], "alice");
+
+    // Replacing the Override with a player from the losing side updates verdicts at once.
+    let res = s
+        .override_result(
+            NAVI_FAZE,
+            json!({ "winner": NAVI, "mvp_player_id": FAZE_PLAYER }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    assert_eq!(res.json()["mvp_player_id"], FAZE_PLAYER);
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(
+        card["mvp"],
+        json!([{ "id": FAZE_PLAYER, "nickname": "Player 20", "rating": null }])
+    );
+    assert_eq!(card["my_mvp_result"], "wrong");
+    assert_eq!(pick_of(&card, "bob").unwrap()["mvp_result"], "correct");
+    assert_eq!(leaderboard_row_in(&s.alice, s.league, "bob").await["mvps"], 1);
+    assert_eq!(leaderboard_row_in(&s.alice, s.league, "alice").await["mvps"], 0);
+
+    // Removing the Override brings back HLTV's state (no stats yet -> pending).
+    let res = s.delete_result_override(NAVI_FAZE).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(res.json()["mvp_player_id"], Value::Null);
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(card["mvp"], Value::Null, "{card}");
+    assert_eq!(card["my_mvp_result"], "pending");
+    assert_eq!(leaderboard_row_in(&s.alice, s.league, "bob").await["mvps"], 0);
+}
+
+#[tokio::test]
+async fn a_result_override_mvp_applies_in_its_league_only_and_its_removal_restores_hltv() {
+    let s = setup().await;
+    let res = s
+        .bob
+        .post(
+            "/api/leagues",
+            &json!({ "event_id": EVENT, "name": "Rivals" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    let other = res.json()["id"].as_i64().unwrap();
+    let token = res.json()["invite_token"].as_str().unwrap().to_string();
+    let res = s
+        .alice
+        .post_empty(&format!("/api/invites/{token}/join"))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    s.announce_navi_faze().await;
+    for league in [s.league, other] {
+        let res = put_prediction(&s.bob, league, NAVI_FAZE, &mvp(NAVI, NAVI_PLAYER)).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    }
+    // HLTV finishes with Player 20 as MVP: bob's MVP Pick (Player 10) is wrong.
+    let id = MatchId(NAVI_FAZE);
+    s.app.source.put_player_stats(
+        id,
+        Some(vec![
+            SeriesPlayerTotal {
+                team_id: TeamId(NAVI),
+                player_id: NAVI_PLAYER,
+                nickname: "Player 10".into(),
+                rating: 1.10,
+                rating_version: "3.0".into(),
+                maps_played: 2,
+            },
+            SeriesPlayerTotal {
+                team_id: TeamId(FAZE),
+                player_id: FAZE_PLAYER,
+                nickname: "Player 20".into(),
+                rating: 1.35,
+                rating_version: "3.0".into(),
+                maps_played: 2,
+            },
+        ]),
+    );
+    s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
+    s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+
+    let bob = &s.bob;
+    let bob_in = |league: i64| async move {
+        let card = card_in(bob, league, NAVI_FAZE).await.unwrap();
+        let row = leaderboard_row_in(bob, league, "bob").await;
+        (
+            card["mvp"].clone(),
+            card["my_mvp_result"].clone(),
+            row["points"].clone(),
+            row["mvps"].clone(),
+        )
+    };
+    let hltv = (
+        json!([{ "id": FAZE_PLAYER, "nickname": "Player 20", "rating": 1.35 }]),
+        json!("wrong"),
+        json!(1),
+        json!(0),
+    );
+    assert_eq!(bob_in(s.league).await, hltv);
+    assert_eq!(bob_in(other).await, hltv);
+
+    // alice's League overrides Match MVP to Player 10.
+    let res = s
+        .override_result(
+            NAVI_FAZE,
+            json!({ "winner": NAVI, "mvp_player_id": NAVI_PLAYER }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    assert_eq!(
+        bob_in(s.league).await,
+        (
+            json!([{ "id": NAVI_PLAYER, "nickname": "Player 10", "rating": null }]),
+            json!("correct"),
+            json!(2),
+            json!(1),
+        )
+    );
+    // The other League still uses HLTV's result.
+    assert_eq!(bob_in(other).await, hltv);
+
+    // Removing the Override brings HLTV's MVP and Points back.
+    let res = s.delete_result_override(NAVI_FAZE).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(bob_in(s.league).await, hltv);
+}
+
+#[tokio::test]
+async fn a_void_result_override_has_no_mvp() {
+    let s = setup().await;
+    s.announce_navi_faze().await;
+    s.predict(&s.bob, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    let id = MatchId(NAVI_FAZE);
+    s.app.source.put_player_stats(
+        id,
+        Some(vec![SeriesPlayerTotal {
+            team_id: TeamId(NAVI),
+            player_id: NAVI_PLAYER,
+            nickname: "Player 10".into(),
+            rating: 1.35,
+            rating_version: "3.0".into(),
+            maps_played: 2,
+        }]),
+    );
+    s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
+    s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.card(&s.bob, NAVI_FAZE).await["my_mvp_result"], "correct");
+
+    let res = s.override_result(NAVI_FAZE, json!({ "void": true })).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    let entry = res.json();
+    assert_eq!(entry["void"], true);
+    assert_eq!(entry["mvp_player_id"], Value::Null);
+    assert_eq!(entry["mvp_nickname"], Value::Null);
+    let card = s.card(&s.bob, NAVI_FAZE).await;
+    assert_eq!(card["mvp"], Value::Null, "{card}");
+    assert_eq!(card["my_mvp_result"], "void");
+    assert_eq!(card["my_points"], 0);
+    let row = leaderboard_row_in(&s.bob, s.league, "bob").await;
+    assert_eq!((row["points"].clone(), row["mvps"].clone()), (json!(0), json!(0)));
+
+    // Removing the Void Override restores HLTV's MVP and Points.
+    let res = s.delete_result_override(NAVI_FAZE).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(s.card(&s.bob, NAVI_FAZE).await["my_mvp_result"], "correct");
+    assert_eq!(leaderboard_row_in(&s.bob, s.league, "bob").await["mvps"], 1);
+}
+
+#[tokio::test]
+async fn a_result_override_with_an_mvp_outside_the_lineups_or_on_void_is_refused() {
+    let s = setup().await;
+    // Before lineups are announced, any MVP player is refused.
+    let res = s
+        .override_result(
+            NAVI_FAZE,
+            json!({ "winner": NAVI, "mvp_player_id": NAVI_PLAYER }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.text());
+    assert_eq!(res.error_code(), "override_invalid");
+
+    s.announce_navi_faze().await;
+    s.announce(VITALITY_G2, vec![lineup(VITALITY, 30), lineup(G2, 40)])
+        .await;
+
+    for body in [
+        json!({ "winner": NAVI, "mvp_player_id": 999 }),
+        json!({ "winner": NAVI, "mvp_player_id": 30 }),
+        json!({ "winner": NAVI, "mvp_player_id": 0 }),
+        json!({ "winner": NAVI, "mvp_player_id": -10 }),
+        json!({ "winner": NAVI, "mvp_player_id": "10" }),
+        json!({ "winner": NAVI, "mvp_player_id": 10.5 }),
+        json!({ "winner": NAVI, "mvp_player_id": true }),
+        json!({ "void": true, "mvp_player_id": NAVI_PLAYER }),
+    ] {
+        let res = s.override_result(NAVI_FAZE, body.clone()).await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            res.text()
+        );
+        assert_eq!(res.error_code(), "override_invalid", "{body}");
+    }
+    let history = s
+        .alice
+        .get(&format!("/api/leagues/{}/overrides", s.league))
+        .await
+        .json();
+    assert_eq!(history["entries"], json!([]));
+
+    // A Bo1 Match with announced lineups accepts an MVP Override.
+    let res = s
+        .override_result(
+            VITALITY_G2,
+            json!({ "winner": VITALITY, "mvp_player_id": 41 }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    assert_eq!(res.json()["mvp_player_id"], 41);
+    assert_eq!(res.json()["mvp_nickname"], "Player 41");
+}
+
+#[tokio::test]
+async fn a_result_override_with_mvp_settles_and_archives_at_the_final() {
+    let s = setup_with_final(true).await;
+    s.announce_navi_faze().await;
+    s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+
+    // HLTV has no stats: overriding the final with winner + MVP settles the
+    // MVP Pick and archives the League at once.
+    let res = s
+        .override_result(
+            NAVI_FAZE,
+            json!({ "winner": NAVI, "mvp_player_id": NAVI_PLAYER }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+
+    let league = s
+        .alice
+        .get(&format!("/api/leagues/{}", s.league))
+        .await
+        .json();
+    assert!(league["archived_at"].is_string(), "{league}");
+    let row = leaderboard_row_in(&s.alice, s.league, "alice").await;
+    assert_eq!(
+        (row["points"].clone(), row["playoff_points"].clone(), row["mvps"].clone()),
+        (json!(2), json!(2), json!(1))
+    );
 }
 
 // --- League lifecycle ------------------------------------------------------------------
