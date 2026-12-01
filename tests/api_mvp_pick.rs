@@ -2,9 +2,9 @@
 //!
 //! A Member may pick one of the ten players of the Match's announced
 //! lineups, from either team, as the Match MVP. It is replaced with the
-//! Prediction, Locks with it, does not hold up the early Reveal, is hidden
-//! like the winner pick, and is kept (with a warning on the card) when the
-//! player leaves the lineup.
+//! Prediction, does not hold up the early Reveal, stays open and hidden until
+//! the Hard Lock (ADR-0006; see tests/api_parts_until_hard_lock.rs), and is
+//! kept (with a warning on the card) when the player leaves the lineup.
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
@@ -288,24 +288,29 @@ async fn a_bot_user_changes_its_mvp_pick_until_hard_lock() {
     s.announce_navi_faze().await;
     s.predict(&s.oracle, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER))
         .await;
-    // The humans Reveal early and are Locked.
+    // The humans Reveal early and their winner picks are Locked.
     s.predict(&s.alice, NAVI_FAZE, json!({ "team_id": NAVI }))
         .await;
     s.predict(&s.bob, NAVI_FAZE, json!({ "team_id": FAZE }))
         .await;
     s.app.clock.advance(Duration::minutes(5));
     let res = s
-        .try_predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER))
+        .try_predict(&s.alice, NAVI_FAZE, mvp(FAZE, NAVI_PLAYER))
         .await;
     assert_eq!(res.error_code(), "match_locked");
 
     s.minutes_before_start(16);
     s.predict(&s.oracle, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER + 1))
         .await;
+    assert_eq!(
+        s.card(&s.oracle, NAVI_FAZE).await["my_mvp_player_id"],
+        NAVI_PLAYER + 1
+    );
+    // The humans see the Bot User's MVP Pick only from Hard Lock on.
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(
         pick_of(&card, "Oracle").unwrap()["mvp_player_id"],
-        NAVI_PLAYER + 1,
+        Value::Null,
         "{card}"
     );
 
@@ -315,6 +320,12 @@ async fn a_bot_user_changes_its_mvp_pick_until_hard_lock() {
         .await;
     assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text());
     assert_eq!(res.error_code(), "match_locked");
+    let card = s.card(&s.alice, NAVI_FAZE).await;
+    assert_eq!(
+        pick_of(&card, "Oracle").unwrap()["mvp_player_id"],
+        NAVI_PLAYER + 1,
+        "{card}"
+    );
 }
 
 // --- Refusals ---------------------------------------------------------------------
@@ -491,11 +502,15 @@ async fn the_early_reveal_does_not_wait_for_mvp_picks() {
 
     let card = s.card(&s.bob, NAVI_FAZE).await;
     assert!(card["lock"]["locked"].as_bool().unwrap(), "{card}");
+    // ADR-0006: alice's MVP Pick stays hidden from bob until Hard Lock.
+    assert_eq!(pick_of(&card, "alice").unwrap()["parts_hidden"], true);
+    assert_eq!(pick_of(&card, "bob").unwrap()["mvp_player_id"], Value::Null);
+    s.minutes_before_start(15);
+    let card = s.card(&s.bob, NAVI_FAZE).await;
     let alice = pick_of(&card, "alice").unwrap();
     assert_eq!(alice["mvp_player_id"], NAVI_PLAYER + 4, "{card}");
     assert_eq!(alice["mvp_nickname"], "Player 14");
     assert_eq!(alice["mvp_result"], "pending");
-    assert_eq!(pick_of(&card, "bob").unwrap()["mvp_player_id"], Value::Null);
 }
 
 #[tokio::test]
@@ -516,14 +531,20 @@ async fn mvp_picks_stay_hidden_until_reveal_and_from_a_bot_user_until_hard_lock(
     s.predict(&s.bob, NAVI_FAZE, mvp(FAZE, FAZE_PLAYER + 1))
         .await;
     s.app.clock.advance(Duration::minutes(5));
-    // The humans see each other's; the Bot User, until its Hard Lock, none.
-    let card = s.card(&s.bob, NAVI_FAZE).await;
-    assert_eq!(pick_of(&card, "alice").unwrap()["mvp_player_id"], 14);
+    // Until Hard Lock nobody sees another Member's MVP Pick (ADR-0006), the
+    // Bot User not even the revealed winner picks.
     for minutes in [60, 16] {
         s.minutes_before_start(minutes);
+        for client in [&s.bob, &s.oracle] {
+            let body = matches_text(client, s.league).await;
+            assert!(
+                !body.contains("\"mvp_player_id\":14"),
+                "leaked before Hard Lock: {body}"
+            );
+        }
         let body = matches_text(&s.oracle, s.league).await;
         assert!(
-            !body.contains("\"mvp_player_id\":14") && !body.contains("\"mvp_player_id\":21"),
+            !body.contains("\"mvp_player_id\":21"),
             "leaked to a Bot User: {body}"
         );
     }

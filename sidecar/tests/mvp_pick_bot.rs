@@ -107,8 +107,15 @@ fn bot_pick_on(view: &Value) -> Value {
         .clone()
 }
 
+/// The bot's revealed pick on Match 42 with the parts the human is shown only
+/// from Hard Lock on filled in from the stored Prediction (ADR-0006).
+async fn bot_pick_with_parts(h: &Harness, league: i64, view: &Value) -> Value {
+    support::with_stored_parts(&h.app, league, 42, bot_pick_on(view)).await
+}
+
 #[tokio::test]
-async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repicks_on_lineup_change() {
+async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repicks_on_lineup_change()
+ {
     let h = Harness::new().await;
     let now: Instant = "2026-11-24T00:00:00Z".parse().unwrap();
     h.app.clock.set(now);
@@ -123,8 +130,26 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
     h.app.source.put_lineups(
         MatchId(42),
         vec![
-            lineup(1, &[(11, "torzsi"), (12, "xertioN"), (13, "Brollan"), (14, "Jimpphat"), (15, "siuhy")]),
-            lineup(2, &[(21, "ZywOo"), (22, "ropz"), (23, "flameZ"), (24, "mezii"), (25, "apEX")]),
+            lineup(
+                1,
+                &[
+                    (11, "torzsi"),
+                    (12, "xertioN"),
+                    (13, "Brollan"),
+                    (14, "Jimpphat"),
+                    (15, "siuhy"),
+                ],
+            ),
+            lineup(
+                2,
+                &[
+                    (21, "ZywOo"),
+                    (22, "ropz"),
+                    (23, "flameZ"),
+                    (24, "mezii"),
+                    (25, "apEX"),
+                ],
+            ),
         ],
     );
 
@@ -134,7 +159,11 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
         .await
         .json();
     let id = league["id"].as_i64().unwrap();
-    let invite = format!("{}/join/{}", h.base, league["invite_token"].as_str().unwrap());
+    let invite = format!(
+        "{}/join/{}",
+        h.base,
+        league["invite_token"].as_str().unwrap()
+    );
     let path = format!("/api/leagues/{id}/matches");
     poller::tick(&h.app.state).await;
 
@@ -195,7 +224,17 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
             .is_success()
     );
     h.app.clock.advance(Duration::minutes(5));
-    let draft = bot_pick_on(&human.get(&path).await.json());
+    let shown = bot_pick_on(&human.get(&path).await.json());
+    assert_eq!(shown["team_id"], 1);
+    for hidden in ["score", "mvp_player_id", "mvp_nickname"] {
+        assert_eq!(
+            shown[hidden],
+            Value::Null,
+            "hidden until Hard Lock: {shown}"
+        );
+    }
+    assert!(shown["rationale"]["mvp_form"].is_null(), "{shown}");
+    let draft = bot_pick_with_parts(&h, id, &human.get(&path).await.json()).await;
     assert_eq!(draft["team_id"], 1);
     assert_eq!(draft["score"], json!({"team_a": 2, "team_b": 0}));
     assert_eq!(draft["mvp_player_id"], 12);
@@ -209,8 +248,26 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
     h.app.source.put_lineups(
         MatchId(42),
         vec![
-            lineup(1, &[(11, "torzsi"), (16, "standin"), (13, "Brollan"), (14, "Jimpphat"), (15, "siuhy")]),
-            lineup(2, &[(21, "ZywOo"), (22, "ropz"), (23, "flameZ"), (24, "mezii"), (25, "apEX")]),
+            lineup(
+                1,
+                &[
+                    (11, "torzsi"),
+                    (16, "standin"),
+                    (13, "Brollan"),
+                    (14, "Jimpphat"),
+                    (15, "siuhy"),
+                ],
+            ),
+            lineup(
+                2,
+                &[
+                    (21, "ZywOo"),
+                    (22, "ropz"),
+                    (23, "flameZ"),
+                    (24, "mezii"),
+                    (25, "apEX"),
+                ],
+            ),
         ],
     );
     let repick_at = now + Duration::minutes(40);
@@ -220,7 +277,7 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
     // On the bot's next tick it detects the changed lineup and re-picks torzsi (11).
     assert_eq!(h.tick(&mut sidecar, repick_at).await.unwrap(), 1);
     assert!(h.scripts.llm_calls.lock().unwrap().is_empty());
-    let repicked = bot_pick_on(&human.get(&path).await.json());
+    let repicked = bot_pick_with_parts(&h, id, &human.get(&path).await.json()).await;
     assert_eq!(repicked["team_id"], 1);
     assert_eq!(repicked["mvp_player_id"], 11);
     assert_eq!(repicked["mvp_nickname"], "torzsi");
@@ -239,7 +296,7 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
     let prelock = start - Duration::minutes(22);
     assert_eq!(h.tick(&mut sidecar, prelock).await.unwrap(), 1);
     assert!(h.scripts.llm_calls.lock().unwrap().is_empty());
-    let final_pick = bot_pick_on(&human.get(&path).await.json());
+    let final_pick = bot_pick_with_parts(&h, id, &human.get(&path).await.json()).await;
     assert_eq!(final_pick["mvp_player_id"], 11);
     assert_eq!(final_pick["mvp_nickname"], "torzsi");
     assert_eq!(final_pick["rationale"]["preliminary"], false);
@@ -264,14 +321,38 @@ async fn without_lineups_or_form_bot_sends_no_mvp_pick_while_winner_and_score_wr
         EventSnapshotBuilder::new(99, "Major")
             .stage(StageKind::Swiss, "Stage 1")
             .swiss_match(42, (1, 0, 0), "MOUZ", "Vitality", start)
-            .swiss_match(43, (1, 0, 0), "MOUZ", "Vitality", start + Duration::hours(1))
+            .swiss_match(
+                43,
+                (1, 0, 0),
+                "MOUZ",
+                "Vitality",
+                start + Duration::hours(1),
+            )
             .build(now),
     );
     h.app.source.put_lineups(
         MatchId(43),
         vec![
-            lineup(1, &[(101, "m1"), (102, "m2"), (103, "m3"), (104, "m4"), (105, "m5")]),
-            lineup(2, &[(21, "ZywOo"), (22, "ropz"), (23, "flameZ"), (24, "mezii"), (25, "apEX")]),
+            lineup(
+                1,
+                &[
+                    (101, "m1"),
+                    (102, "m2"),
+                    (103, "m3"),
+                    (104, "m4"),
+                    (105, "m5"),
+                ],
+            ),
+            lineup(
+                2,
+                &[
+                    (21, "ZywOo"),
+                    (22, "ropz"),
+                    (23, "flameZ"),
+                    (24, "mezii"),
+                    (25, "apEX"),
+                ],
+            ),
         ],
     );
 
@@ -281,7 +362,11 @@ async fn without_lineups_or_form_bot_sends_no_mvp_pick_while_winner_and_score_wr
         .await
         .json();
     let id = league["id"].as_i64().unwrap();
-    let invite = format!("{}/join/{}", h.base, league["invite_token"].as_str().unwrap());
+    let invite = format!(
+        "{}/join/{}",
+        h.base,
+        league["invite_token"].as_str().unwrap()
+    );
     let path = format!("/api/leagues/{id}/matches");
     poller::tick(&h.app.state).await;
 
@@ -313,12 +398,16 @@ async fn without_lineups_or_form_bot_sends_no_mvp_pick_while_winner_and_score_wr
     h.app.clock.advance(Duration::minutes(5));
     let view = human.get(&path).await.json();
     for idx in 0..2 {
-        let pick = view["stages"][0]["groups"][0]["matches"][idx]["predictions"]["revealed"]
+        let card = &view["stages"][0]["groups"][0]["matches"][idx];
+        let pick = card["predictions"]["revealed"]
             .as_array()
             .unwrap()
             .iter()
             .find(|p| p["is_bot"] == true)
-            .unwrap();
+            .unwrap()
+            .clone();
+        let game = card["id"].as_i64().unwrap();
+        let pick = support::with_stored_parts(&h.app, id, game, pick).await;
         assert_eq!(pick["team_id"], 1);
         assert_eq!(pick["score"], json!({"team_a": 2, "team_b": 0}));
         assert!(pick["mvp_player_id"].is_null());
@@ -366,8 +455,26 @@ async fn hybrid_anchored_makes_no_llm_call_for_mvp_or_lineup_repick() {
     h.app.source.put_lineups(
         MatchId(42),
         vec![
-            lineup(1, &[(11, "torzsi"), (12, "xertioN"), (13, "Brollan"), (14, "Jimpphat"), (15, "siuhy")]),
-            lineup(2, &[(21, "ZywOo"), (22, "ropz"), (23, "flameZ"), (24, "mezii"), (25, "apEX")]),
+            lineup(
+                1,
+                &[
+                    (11, "torzsi"),
+                    (12, "xertioN"),
+                    (13, "Brollan"),
+                    (14, "Jimpphat"),
+                    (15, "siuhy"),
+                ],
+            ),
+            lineup(
+                2,
+                &[
+                    (21, "ZywOo"),
+                    (22, "ropz"),
+                    (23, "flameZ"),
+                    (24, "mezii"),
+                    (25, "apEX"),
+                ],
+            ),
         ],
     );
 
@@ -377,7 +484,11 @@ async fn hybrid_anchored_makes_no_llm_call_for_mvp_or_lineup_repick() {
         .await
         .json();
     let id = league["id"].as_i64().unwrap();
-    let invite = format!("{}/join/{}", h.base, league["invite_token"].as_str().unwrap());
+    let invite = format!(
+        "{}/join/{}",
+        h.base,
+        league["invite_token"].as_str().unwrap()
+    );
     let path = format!("/api/leagues/{id}/matches");
     poller::tick(&h.app.state).await;
 
@@ -418,8 +529,26 @@ async fn hybrid_anchored_makes_no_llm_call_for_mvp_or_lineup_repick() {
     h.app.source.put_lineups(
         MatchId(42),
         vec![
-            lineup(1, &[(11, "torzsi"), (16, "standin"), (13, "Brollan"), (14, "Jimpphat"), (15, "siuhy")]),
-            lineup(2, &[(21, "ZywOo"), (22, "ropz"), (23, "flameZ"), (24, "mezii"), (25, "apEX")]),
+            lineup(
+                1,
+                &[
+                    (11, "torzsi"),
+                    (16, "standin"),
+                    (13, "Brollan"),
+                    (14, "Jimpphat"),
+                    (15, "siuhy"),
+                ],
+            ),
+            lineup(
+                2,
+                &[
+                    (21, "ZywOo"),
+                    (22, "ropz"),
+                    (23, "flameZ"),
+                    (24, "mezii"),
+                    (25, "apEX"),
+                ],
+            ),
         ],
     );
     let t2 = start - Duration::minutes(20);

@@ -18,8 +18,13 @@ export type RevealedPrediction = {
   is_bot: boolean;
   /** A Bot User's Prediction before Hard Lock: it may still change. */
   preliminary: boolean;
-  /** The Prediction's Rationale, if it has one (#23). */
+  /** The Prediction's Rationale, if it has one (#23); without `p_score`/`mvp_form` while `parts_hidden`. */
   rationale: Rationale | null;
+  /**
+   * Another Member's Exact Score and MVP Pick before Hard Lock (ADR-0006): they
+   * may still change, so the parts and their results are `null`. Never on my own.
+   */
+  parts_hidden: boolean;
   /** The Exact Score (#79), in the card's team order. */
   score: Score | null;
   /** How the Exact Score scored; `null` on a Match that offers none (a Bo1). */
@@ -27,8 +32,8 @@ export type RevealedPrediction = {
   /** The MVP Pick (#82), an HLTV player id, and the player's nickname. */
   mvp_player_id: number | null;
   mvp_nickname: string | null;
-  /** How the MVP Pick scored (`pending` until the Match MVP is known). */
-  mvp_result: PartResult;
+  /** How the MVP Pick scored (`pending` until the Match MVP is known); `null` while `parts_hidden`. */
+  mvp_result: PartResult | null;
 };
 
 /** "N of M predicted"; `revealed` stays null until Reveal (`PredictionsView`). */
@@ -55,7 +60,17 @@ export type MatchCard = {
   status: MatchStatus;
   winner: number | null;
   score: { team_a: number; team_b: number } | null;
-  lock: { locks_at: string | null; locked_at: string | null; locked: boolean; edit_window: boolean; can_predict: boolean };
+  lock: {
+    locks_at: string | null;
+    locked_at: string | null;
+    locked: boolean;
+    edit_window: boolean;
+    can_predict: boolean;
+    /** The Hard Lock: until then my Exact Score and MVP Pick stay editable (ADR-0006). */
+    hard_locks_at: string | null;
+    /** I can set, change or clear my Exact Score and MVP Pick now (`partsWindow`). */
+    can_edit_parts: boolean;
+  };
   my_prediction: number | null;
   /** My Exact Score (#79), in the card's team order. */
   my_score: Score | null;

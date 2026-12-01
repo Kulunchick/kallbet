@@ -23,7 +23,10 @@
 //!
 //! The Prediction is always the caller's own (`CurrentUser`, a session or a
 //! Bot User's Bearer token); nothing in the path or body names a User. A
-//! human is Locked by an early Reveal, a Bot User only by the Hard Lock.
+//! human's winner pick is Locked by an early Reveal, a Bot User only by the
+//! Hard Lock. After the humans' Lock and before the Hard Lock a human may
+//! still change the optional parts of a stored Prediction by sending its
+//! winner pick unchanged (ADR-0006, [`predict_parts_after_lock`]).
 //!
 //! Lock is re-checked on the server at submission, from the same evaluation
 //! the Matches view uses, so a stale page cannot bypass it.
@@ -215,6 +218,42 @@ async fn predict_as_bot(
         .ok_or(ApiError::conflict("match_locked"))
 }
 
+/// A human Member's write after the humans' Lock (an early Reveal or the end
+/// of the final edit window) and before the Hard Lock (ADR-0006): it may set,
+/// change or clear the optional parts (Exact Score, MVP Pick) of the
+/// Member's stored Prediction, provided `write.team` is that Prediction's
+/// winner pick. A changed winner, no stored Prediction (or one that does not
+/// count: a team no longer playing, a Member not Eligible) and the Hard Lock
+/// are 409 `match_locked`. The Rationale is replaced with the write, as
+/// always. Nothing here opens an edit window or touches a Lock or Reveal
+/// stamp: the Match stays Locked for the winner pick.
+async fn predict_parts_after_lock(
+    db: &mut SqliteConnection,
+    league: &League,
+    user: UserId,
+    matches: &league_matches::LeagueMatches,
+    game: &SourcedMatch,
+    write: PredictionWrite<'_>,
+    now: DateTime<Utc>,
+) -> ApiResult<Prediction> {
+    let match_id = game.data.id;
+    let outcome = matches.outcome(match_id).ok_or(ApiError::not_found())?;
+    let stored = matches
+        .prediction_of(match_id, user)
+        .filter(|_| outcome.eligible.contains(&user));
+    let Some(stored) = stored else {
+        return Err(ApiError::conflict("match_locked"));
+    };
+    if outcome.is_hard_locked() || stored.team_id != write.team {
+        return Err(ApiError::conflict("match_locked"));
+    }
+    let lineups = lineups_of(db, game, &write).await?;
+    validate_parts(game, lineups.as_ref(), stored.mvp_player_id, &write)?;
+    predictions::update_parts(&mut *db, league.id, match_id, user, &write, now)
+        .await?
+        .ok_or(ApiError::conflict("match_locked"))
+}
+
 async fn predict(
     db: &mut SqliteConnection,
     league: &League,
@@ -229,8 +268,11 @@ async fn predict(
         .match_by_id(match_id)
         .ok_or(ApiError::not_found())?;
     let outcome = matches.outcome(match_id).ok_or(ApiError::not_found())?;
+    if outcome.is_locked() {
+        return predict_parts_after_lock(db, league, user, &matches, game, write, now).await;
+    }
     let window = matches.edit_windows.get(&match_id);
-    if outcome.is_locked() || window.is_some_and(|(owner, _)| *owner != user) {
+    if window.is_some_and(|(owner, _)| *owner != user) {
         return Err(ApiError::conflict("match_locked"));
     }
     let lineups = lineups_of(db, game, &write).await?;

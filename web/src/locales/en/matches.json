@@ -85,6 +85,12 @@
     "wrong": "MVP Pick {{player}}: wrong",
     "short": "MVP {{player}}"
   },
+  "parts": {
+    "openUntil": "Score and MVP are open until {{time}}. Your winner pick is locked.",
+    "open": "Score and MVP are open until the match locks for good. Your winner pick is locked.",
+    "hiddenUntil": "Other members' scores and MVP picks are hidden until {{time}}.",
+    "hidden": "Other members' scores and MVP picks are hidden until the match locks for good."
+  },
   "bot": {
     "badge": "Bot",
     "pick": "{{nickname}} (bot)",

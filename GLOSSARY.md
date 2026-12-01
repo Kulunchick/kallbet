@@ -65,15 +65,15 @@ A Match that counts for nothing: cancelled, or reported without a winner.
 ### Predicting
 
 **Prediction**:
-A Member's choice of the winning team for one Match (the winner pick), with an optional Exact Score and an optional MVP Pick. It is made, changed, Locked and revealed as a whole; only the winner pick is required.
+A Member's choice of the winning team for one Match (the winner pick), with an optional Exact Score and an optional MVP Pick. Only the winner pick is required. The winner pick Locks and is revealed at the Lock; the optional parts stay open, and hidden from the other Members, until the Hard Lock.
 _Avoid_: Bet, stake, wager
 
 **Exact Score**:
-An optional part of a Prediction: the series map score of a Bo3 or Bo5 Match in favour of the team the Member picked to win (2-0 or 2-1 in a Bo3; 3-0, 3-1 or 3-2 in a Bo5). A Bo1 has none. A correct one earns one more Point; it is Void when the Match is Void, or when no map score is known 24 hours after the Match finished.
+An optional part of a Prediction: the series map score of a Bo3 or Bo5 Match in favour of the team the Member picked to win (2-0 or 2-1 in a Bo3; 3-0, 3-1 or 3-2 in a Bo5). A Bo1 has none. A correct one earns one more Point; it is Void when the Match is Void, or when no map score is known 24 hours after the Match finished. A Member with a winner pick may set, change or clear it until the Hard Lock, even after the Lock, without changing the winner pick; other Members see it only from the Hard Lock on.
 _Avoid_: Correct score, scoreline (in names, the API and the UI)
 
 **MVP Pick**:
-An optional part of a Prediction: one of the ten players of the Match's announced lineups, from either team, chosen as the Match MVP. It cannot be made while the lineups are unknown, nor on a Match HLTV does not know (a local id, or one added by hand). If the picked player later leaves the announced lineup the pick is kept and the Match card warns, so the Member can pick someone else while the Match is open. It Locks and is revealed with the winner pick and never holds up the early Reveal.
+An optional part of a Prediction: one of the ten players of the Match's announced lineups, from either team, chosen as the Match MVP. It cannot be made while the lineups are unknown, nor on a Match HLTV does not know (a local id, or one added by hand). If the picked player later leaves the announced lineup the pick is kept and the Match card warns, so the Member can pick someone else while the Match is open. Like the Exact Score it stays open until the Hard Lock for a Member with a winner pick, is shown to other Members only from the Hard Lock on, and never holds up the early Reveal.
 _Avoid_: Player bet, MVP bet (in names, the API and the UI)
 
 **Match MVP**
@@ -81,19 +81,19 @@ _Avoid_: Player bet, MVP bet (in names, the API and the UI)
 Every player who played at least one map and shares the highest HLTV Rating over the whole series, at the precision HLTV shows.
 
 **Rationale**:
-An optional structured explanation attached to a Prediction, in practice by a Bot User: the estimated win probability of the picked team, a short summary in one or more interface languages, verified adjustment factors with evidence links, and whether the pick goes against the market favourite. It is replaced with the Prediction and shown only with it, so it is hidden until Reveal (from a Bot User, until Hard Lock).
+An optional structured explanation attached to a Prediction, in practice by a Bot User: the estimated win probability of the picked team, a short summary in one or more interface languages, verified adjustment factors with evidence links, and whether the pick goes against the market favourite. It is replaced with the Prediction and shown only with it, so it is hidden until Reveal (from a Bot User, until Hard Lock); its numbers about the optional parts (the Exact Score's probability, the MVP's form) are hidden until Hard Lock.
 _Avoid_: Explanation, reasoning, analysis (in names and the API; the SPA's text may say "AI reasoning")
 
 **Lock**:
-The moment after which no Prediction for a Match can be made or changed: Scheduled Start minus 15 minutes (once both teams are known), actual start, or Reveal, whichever comes first. Once every Eligible Member has predicted (or the Match starts or cancels), a Lock is never undone; if an `Upcoming` Match is postponed while someone Eligible has not yet predicted, it reopens until the new deadline. A Bot User is bound by the Hard Lock only.
+The moment after which no Prediction for a Match can be made and no winner pick changed: Scheduled Start minus 15 minutes (once both teams are known), actual start, or Reveal, whichever comes first. The Exact Score and MVP Pick of an existing Prediction stay open until the Hard Lock. Once every Eligible Member has predicted (or the Match starts or cancels), a Lock is never undone; if an `Upcoming` Match is postponed while someone Eligible has not yet predicted, it reopens until the new deadline. A Bot User is bound by the Hard Lock only.
 _Avoid_: Deadline, close
 
 **Hard Lock**:
-The Lock that does not come from an early Reveal: Scheduled Start minus 15 minutes, actual Match start, or cancellation, whichever comes first. After it neither human Members nor Bot Users can make or change Predictions. A Stage's Pick'em has one too: the Stage's first Match starting, with no 15-minute lead.
+The Lock that does not come from an early Reveal: Scheduled Start minus 15 minutes, actual Match start, or cancellation, whichever comes first. After it neither human Members nor Bot Users can make or change Predictions or any of their parts, and every part of everyone's Predictions is shown. A Stage's Pick'em has one too: the Stage's first Match starting, with no 15-minute lead.
 _Avoid_: Final lock, bot deadline
 
 **Reveal**:
-The moment Members can see each other's Predictions for a Match: when every human Eligible Member has predicted, or at Lock. A Reveal also Locks the Match for the human Members.
+The moment Members can see each other's winner picks for a Match: when every human Eligible Member has predicted, or at Lock. A Reveal also Locks the Match for the human Members. Other Members' Exact Scores and MVP Picks are shown only from the Hard Lock on.
 
 **Eligible Member**:
 A Member whose Prediction counts for a Match: one who joined the League before that Match's Lock (for a Bot User, its Hard Lock) and is still a Member. An early Reveal waits for the human ones only.

@@ -1,6 +1,11 @@
 mod support;
 use chrono::Duration;
-use kallbet::{domain::{MatchFormat, StageKind}, poller, ports::Clock, testing::EventSnapshotBuilder};
+use kallbet::{
+    domain::{MatchFormat, StageKind},
+    poller,
+    ports::Clock,
+    testing::EventSnapshotBuilder,
+};
 use serde_json::{Value, json};
 use support::Harness;
 
@@ -53,7 +58,13 @@ async fn restart_reuses_draft_and_prelock_updates_after_human_reveal() {
             .unwrap()
             .clone()
     };
-    let draft = pick(human.get(&path).await.json());
+    let shown = pick(human.get(&path).await.json());
+    assert_eq!(
+        shown["score"],
+        Value::Null,
+        "hidden until Hard Lock (ADR-0006)"
+    );
+    let draft = support::with_stored_parts(app, id, 42, pick(human.get(&path).await.json())).await;
     assert_eq!(draft["team_id"], 1);
     assert_eq!(draft["score"], json!({"team_a": 2, "team_b": 0}));
     assert!(draft["rationale"]["p_score"].as_f64().unwrap() > 0.0);
@@ -72,7 +83,8 @@ async fn restart_reuses_draft_and_prelock_updates_after_human_reveal() {
             .is::<kallbet_ai::TemporalLeakError>()
     );
     assert!(h.scripts.llm_calls.lock().unwrap().is_empty());
-    let final_pick = pick(human.get(&path).await.json());
+    let final_pick =
+        support::with_stored_parts(app, id, 42, pick(human.get(&path).await.json())).await;
     assert_eq!(final_pick["rationale"]["preliminary"], false);
     assert_eq!(final_pick["score"], json!({"team_a": 2, "team_b": 0}));
     assert!(final_pick["rationale"]["p_score"].as_f64().unwrap() > 0.0);
@@ -94,21 +106,43 @@ async fn bo1_prediction_has_no_score_or_score_probability() {
             .build(now),
     );
     let human = h.app.user("Alice").await;
-    let league = human.post("/api/leagues", &json!({"name":"Friends","event_id":99})).await.json();
-    let invite = format!("{}/join/{}", h.base, league["invite_token"].as_str().unwrap());
+    let league = human
+        .post("/api/leagues", &json!({"name":"Friends","event_id":99}))
+        .await
+        .json();
+    let invite = format!(
+        "{}/join/{}",
+        h.base,
+        league["invite_token"].as_str().unwrap()
+    );
     poller::tick(&h.app.state).await;
     let mut sidecar = h.sidecar(&invite).await;
     assert_eq!(sidecar.tick().await.unwrap(), 1);
     assert!(h.scripts.llm_calls.lock().unwrap().is_empty());
     let bot = h.app.bot("vrs", "Baseline").await;
-    let view: Value = bot.get(&format!("/api/leagues/{}/matches", league["id"])).await.json();
+    let view: Value = bot
+        .get(&format!("/api/leagues/{}/matches", league["id"]))
+        .await
+        .json();
     let card = &view["stages"][0]["groups"][0]["matches"][0];
     assert!(card["my_score"].is_null());
-    human.put(&format!("/api/leagues/{}/matches/42/prediction", league["id"]), &json!({"team_id": 2})).await;
+    human
+        .put(
+            &format!("/api/leagues/{}/matches/42/prediction", league["id"]),
+            &json!({"team_id": 2}),
+        )
+        .await;
     h.app.clock.advance(Duration::minutes(5));
-    let view: Value = human.get(&format!("/api/leagues/{}/matches", league["id"])).await.json();
-    let picks = view["stages"][0]["groups"][0]["matches"][0]["predictions"]["revealed"].as_array().unwrap();
-    let pick = picks.iter().find(|p| p["is_bot"] == true).unwrap();
+    let view: Value = human
+        .get(&format!("/api/leagues/{}/matches", league["id"]))
+        .await
+        .json();
+    let picks = view["stages"][0]["groups"][0]["matches"][0]["predictions"]["revealed"]
+        .as_array()
+        .unwrap();
+    let pick = picks.iter().find(|p| p["is_bot"] == true).unwrap().clone();
+    let league_id = league["id"].as_i64().unwrap();
+    let pick = support::with_stored_parts(&h.app, league_id, 42, pick).await;
     assert!(pick["score"].is_null());
     assert!(pick["rationale"]["p_score"].is_null());
 }

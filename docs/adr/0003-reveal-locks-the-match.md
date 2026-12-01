@@ -35,3 +35,7 @@ The rule keeps a Lock across postponements *because Predictions may already have
 - **Missing human Predictions**: If a Match is still `Upcoming`, Scheduled Start minus 15 minutes moves back into the future (or disappears, or leaves a team TBD), and at least one human Eligible Member (as of the stored Lock) has not yet predicted (or zero Predictions exist), the stored Lock (`locked_at`, `revealed_at`, `hard_locked_at`) clears so everyone can predict until the new deadline. (Because revealed Picks disappear again until the new Reveal, human Members do not gain the ability to change what was kept hidden unless a postponement actually opened the Match for a latecomer.)
 - **Missing Bot User Predictions after humans' early Reveal**: If every human Eligible Member predicted (keeping the humans' Lock and Reveal intact), but a Bot User Eligible Member missed predicting before a scheduled Hard Lock and the `Upcoming` Match is postponed, `hard_locked_at` alone clears so the Bot User can predict until the new Hard Lock (remaining blind to the humans' revealed Picks until then).
 - Once every Eligible Member has predicted, or once the Match has started or been cancelled, stored Locks remain permanent across any postponement as before.
+
+## Amendment: optional parts (ADR-0006)
+
+_Contradicts the rule above for the Exact Score and the MVP Pick only._ The winner pick Locks as above. A human Member's Exact Score and MVP Pick stay open until the Hard Lock, and other Members' are hidden until then, even after the early Reveal. See ADR-0006.
