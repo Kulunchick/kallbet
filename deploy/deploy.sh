@@ -49,7 +49,12 @@ if [ -n "$(git -C "$root" status --porcelain)" ]; then
 fi
 
 echo "==> building kallbet:$tag"
-docker build --build-arg "KALLBET_SERVER_FEATURES=${KALLBET_SERVER_FEATURES:-}" -t "kallbet:$tag" "$root"
+if [ -n "${KALLBET_SERVER_FEATURES:-}" ]; then
+  # HLTV Match details: the glibc image (Dockerfile.hltv, docs/deploy.md).
+  docker build -f "$root/Dockerfile.hltv" --build-arg "KALLBET_SERVER_FEATURES=$KALLBET_SERVER_FEATURES" -t "kallbet:$tag" "$root"
+else
+  docker build -t "kallbet:$tag" "$root"
+fi
 
 if [ "$with_sidecar" = true ]; then
   echo "==> building kallbet-ai:$tag ($ai_target${ai_features:+, features: $ai_features})"

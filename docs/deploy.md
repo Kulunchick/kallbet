@@ -83,7 +83,9 @@ HLTV collection on the server (spec #67) goes only through the shared `hltv-clie
 | Binary | Feature | Image |
 |---|---|---|
 | `kallbet-ai` | `hltv-impersonate` (forwards to `hltv-client/impersonate`) | `Dockerfile.sidecar`, build argument `KALLBET_AI_FEATURES=hltv-impersonate` |
-| `kallbet` | `hltv-impersonate` (same forwarding) | `KALLBET_SERVER_FEATURES=hltv-impersonate` enables Match details in the server image via `deploy.sh` |
+| `kallbet` | `hltv-impersonate` (same forwarding) | `Dockerfile.hltv` (glibc, Debian): `deploy.sh` uses it whenever `KALLBET_SERVER_FEATURES=hltv-impersonate` is set |
+
+The server's HLTV image is glibc, not the musl/Alpine `Dockerfile` with the feature: on 2026-12-01 the musl build's requests from the server met a Cloudflare challenge twice (21:45 and 22:23 UTC) while a glibc build of the same client on the same host was served a normal page. Operator decision (2026-12-02): run the server's HLTV client on glibc. The stop rule is unchanged.
 
 To ship it, set `KALLBET_AI_FEATURES=hltv-impersonate` next to `KALLBET_DEPLOY_SIDECAR=true` in `deploy/deploy.env` (or the shell). `deploy.sh` passes it to `docker build --build-arg`. `docker compose --profile sidecar build` on the server reads the same variable from the shell or `/opt/kallbet/.env`. The binary is still copied to `/opt/kallbet` the usual way: `deploy.sh` streams the `kallbet-ai:<sha>` image over ssh, and compose starts it. Then turn collection on in `sidecar.env` (`SIDECAR_HLTV_ENABLED=true`, budget, concurrency, interval: see `deploy/sidecar/sidecar.env.example`).
 
