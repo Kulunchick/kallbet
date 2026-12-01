@@ -22,12 +22,15 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::db;
 use crate::domain::league::final_decided;
+use crate::domain::scoring::Verdict;
 use crate::domain::{EventId, EventSnapshot, Match, MatchStatus};
 use crate::league_matches::{self, LeagueMatches};
 use crate::notifications;
 use crate::state::AppState;
 use crate::store::events;
 use crate::store::leagues::{self, League};
+
+pub mod match_details;
 
 pub const EVENT_LIST_EVERY: Duration = Duration::hours(6);
 pub const MATCHES_EVERY: Duration = Duration::minutes(5);
@@ -67,6 +70,9 @@ async fn run(state: &AppState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
         poll_event(state, event, now).await?;
     }
 
+    if let Err(error) = match_details::step(state).await {
+        tracing::warn!("polling Match details failed: {error}");
+    }
     for league in leagues::active(&state.db).await? {
         let matches = league_matches::evaluate(&state.db, &league, now).await?;
         after_poll(state, &league, &matches, now).await?;
@@ -88,10 +94,9 @@ async fn after_poll(
     Ok(())
 }
 
-/// Archives the League once the final has a winner in its effective view
-/// (#17). Idempotent, so it may run on every tick; #13's Override endpoint
-/// that sets a winner calls it too, so the League archives at once. Returns
-/// whether this call archived it.
+/// Archives the League once the final has a winner and any MVP Picks on
+/// finished Matches have settled. This keeps the Event eligible for HLTV
+/// collection while the final Leaderboard can still gain Points.
 pub async fn archive_if_final_decided(
     state: &AppState,
     league: &League,
@@ -99,6 +104,17 @@ pub async fn archive_if_final_decided(
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     if league.archived_at.is_some() || !final_decided(&matches.view) {
+        return Ok(false);
+    }
+    let awaiting_stats = matches.predictions.iter().any(|pick| {
+        pick.mvp_player_id.is_some()
+            && pick.match_id.0 > 0
+            && matches.view.match_by_id(pick.match_id).is_some_and(|game| {
+                game.data.status == MatchStatus::Finished
+                    && matches.judge(game, pick.user_id).mvp == Verdict::Pending
+            })
+    });
+    if awaiting_stats {
         return Ok(false);
     }
     leagues::archive(&state.db, league.id, now).await

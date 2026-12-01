@@ -104,11 +104,25 @@ impl Setup {
         card_in(client, self.league, game).await
     }
 
-    /// alice and bob predict NAVI vs FaZe now and their final edit window
-    /// runs out: the humans' early Reveal. Returns its instant.
+    /// alice and bob predict NAVI vs FaZe now, each with an Exact Score
+    /// (NAVI 2-1, FaZe 2-0), and their final edit window runs out: the
+    /// humans' early Reveal. Returns its instant.
     async fn humans_reveal_early(&self) -> DateTime<Utc> {
-        self.predict(&self.alice, NAVI_FAZE, NAVI).await;
-        self.predict(&self.bob, NAVI_FAZE, FAZE).await;
+        for (client, team, score) in [
+            (&self.alice, NAVI, json!({ "team_a": 2, "team_b": 1 })),
+            (&self.bob, FAZE, json!({ "team_a": 0, "team_b": 2 })),
+        ] {
+            let res = client
+                .put(
+                    &format!(
+                        "/api/leagues/{}/matches/{NAVI_FAZE}/prediction",
+                        self.league
+                    ),
+                    &json!({ "team_id": team, "score": score }),
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+        }
         let revealed_at = self.app.clock.now() + Duration::minutes(5);
         self.app.clock.set(revealed_at);
         let card = self.card(&self.alice, NAVI_FAZE).await;
@@ -597,9 +611,7 @@ async fn hard_lock_reopens_on_postponement_when_bot_did_not_predict() {
     s.minutes_before_start(14);
     poller::tick(&s.app.state).await;
     assert_eq!(
-        s.try_predict(&s.oracle, NAVI_FAZE, FAZE)
-            .await
-            .error_code(),
+        s.try_predict(&s.oracle, NAVI_FAZE, FAZE).await.error_code(),
         "match_locked"
     );
 
@@ -613,9 +625,7 @@ async fn hard_lock_reopens_on_postponement_when_bot_did_not_predict() {
     // Humans stay Locked and Revealed; the Bot User's Hard Lock reopened and
     // it is blind to revealed Picks again until the new Hard Lock.
     assert_eq!(
-        s.try_predict(&s.alice, NAVI_FAZE, FAZE)
-            .await
-            .error_code(),
+        s.try_predict(&s.alice, NAVI_FAZE, FAZE).await.error_code(),
         "match_locked"
     );
     assert_eq!(
@@ -637,15 +647,15 @@ async fn hard_lock_reopens_on_postponement_when_bot_did_not_predict() {
     // postponement keeps it Locked.
     s.app.clock.set(moved - Duration::minutes(14));
     poller::tick(&s.app.state).await;
-    s.app
-        .source
-        .postpone(EventId(EVENT), MatchId(NAVI_FAZE), moved + Duration::days(1));
+    s.app.source.postpone(
+        EventId(EVENT),
+        MatchId(NAVI_FAZE),
+        moved + Duration::days(1),
+    );
     s.app.clock.advance(Duration::minutes(5));
     poller::tick(&s.app.state).await;
     assert_eq!(
-        s.try_predict(&s.oracle, NAVI_FAZE, NAVI)
-            .await
-            .error_code(),
+        s.try_predict(&s.oracle, NAVI_FAZE, NAVI).await.error_code(),
         "match_locked"
     );
 }
@@ -726,10 +736,11 @@ async fn before_hard_lock_a_bot_user_is_shown_no_revealed_prediction() {
             json!(s.start - Duration::minutes(15))
         );
         // No human's Prediction is anywhere in the response: not their ids,
-        // not their Nicknames.
+        // not their Nicknames, not their Exact Scores.
         for needle in [
             "\"alice\"".to_string(),
             "\"bob\"".to_string(),
+            "\"score\":{".to_string(),
             format!("\"user_id\":{alice}"),
             format!("\"user_id\":{bob}"),
         ] {
@@ -754,6 +765,10 @@ async fn before_hard_lock_a_bot_user_is_shown_no_revealed_prediction() {
     assert_eq!(
         revealed(&card),
         pairs(&[("Oracle", NAVI), ("alice", NAVI), ("bob", FAZE)])
+    );
+    assert_eq!(
+        pick_of(&card, "bob")["score"],
+        json!({ "team_a": 0, "team_b": 2 })
     );
     assert_eq!(
         s.try_predict(&s.oracle, NAVI_FAZE, FAZE).await.error_code(),

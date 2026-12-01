@@ -1115,9 +1115,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "flate2",
  "hex",
  "reqwest",
  "rustls",
+ "scraper",
+ "serde",
  "sha2",
  "thiserror",
  "tokio",

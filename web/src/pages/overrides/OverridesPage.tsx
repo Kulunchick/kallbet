@@ -7,6 +7,7 @@ import { errorMessage } from "../../api/client";
 import { getLeague } from "../leagues/api";
 import { useLoad } from "../../api/useLoad";
 import { getMatches } from "../matches/api";
+import { formatScore, mvpGroups, scoreOptions, type Format, type Lineups } from "../matches/parts";
 import { formatStart } from "../matches/time";
 import {
   addMatch,
@@ -113,8 +114,21 @@ function describe(t: ReturnType<typeof useTranslation>["t"], e: Entry, language:
       return t("describe.scheduled_start", {
         time: e.scheduled_start ? formatStart(e.scheduled_start, language) : "?",
       });
-    case "result":
-      return e.void ? t("describe.void") : t("describe.winner", { team: e.winner?.name ?? "?" });
+    case "result": {
+      if (e.void) return t("describe.void");
+      const team = e.winner?.name ?? "?";
+      const mvp = e.mvp_player_id !== null ? (e.mvp_nickname ?? `#${e.mvp_player_id}`) : null;
+      if (e.score && mvp) {
+        return t("describe.winnerScoreMvp", { team, score: formatScore(e.score), mvp });
+      }
+      if (e.score) {
+        return t("describe.winnerScore", { team, score: formatScore(e.score) });
+      }
+      if (mvp) {
+        return t("describe.winnerMvp", { team, mvp });
+      }
+      return t("describe.winner", { team });
+    }
     case "teams":
       return t("describe.teams", { a: e.team_a?.name ?? "?", b: e.team_b?.name ?? "?" });
     case "hidden":
@@ -163,6 +177,9 @@ function History({ entries }: { entries: Entry[] }) {
 
 type Action = "scheduled_start" | "winner" | "void" | "teams" | "hidden";
 
+/** A Match the form can correct; `format` and `lineups` are known for the visible ones. */
+type FormMatch = MatchRef & { format?: Format; lineups?: Lineups | null };
+
 function AdminTools({
   league,
   data,
@@ -178,7 +195,7 @@ function AdminTools({
   const warnings = useLoad(() => getWarnings(league), [league]).result;
   const [error, setError] = useState<unknown>(null);
 
-  const visible: MatchRef[] =
+  const visible: FormMatch[] =
     matches.state === "ready"
       ? matches.data.stages.flatMap((s) =>
           s.groups.flatMap((g) =>
@@ -189,12 +206,14 @@ function AdminTools({
               team_b: m.team_b,
               scheduled_start: m.scheduled_start,
               status: m.status,
+              format: m.format,
+              lineups: m.lineups,
             })),
           ),
         )
       : [];
   const hiddenIds = new Set(data.hidden.map((m) => m.id));
-  const all = [...visible.filter((m) => !hiddenIds.has(m.id)), ...data.hidden];
+  const all: FormMatch[] = [...visible.filter((m) => !hiddenIds.has(m.id)), ...data.hidden];
 
   const [pending, setPending] = useState<string | null>(null);
 
@@ -302,7 +321,7 @@ function OverrideForm({
   teams,
   onSubmit,
 }: {
-  matches: MatchRef[];
+  matches: FormMatch[];
   teams: { id: number; name: string }[];
   onSubmit: (match: number, body: OverrideBody) => void;
 }) {
@@ -315,13 +334,28 @@ function OverrideForm({
   const [teamB, setTeamB] = useState<number | null>(null);
   const selected = matches.find((m) => m.id === matchId) ?? null;
   const players = [selected?.team_a, selected?.team_b].filter((x) => x != null);
+  // The map scores the chosen winner can have won by (none on a Bo1).
+  const winnerSide = winner === null ? null : selected?.team_a?.id === winner ? "a" : selected?.team_b?.id === winner ? "b" : null;
+  const scores = selected?.format && winnerSide ? scoreOptions(selected.format, winnerSide) : [];
+  const [scoreKey, setScoreKey] = useState("");
+  const score = scores.find((s) => formatScore(s) === scoreKey) ?? null;
+  const lineupGroups = mvpGroups(selected?.lineups ?? null);
+  const lineupPlayers = lineupGroups.flatMap((g) => g.players);
+  const [mvpPlayerId, setMvpPlayerId] = useState<number | null>(null);
+  const mvp = lineupPlayers.find((p) => p.id === mvpPlayerId)?.id ?? null;
 
   const body = (): OverrideBody | null => {
     switch (action) {
       case "scheduled_start":
         return start ? { field: "scheduled_start", scheduled_start: new Date(start).toISOString() } : null;
       case "winner":
-        return winner !== null ? { field: "result", winner } : null;
+        if (winner === null) return null;
+        return {
+          field: "result",
+          winner,
+          ...(score ? { score } : {}),
+          ...(mvp !== null ? { mvp_player_id: mvp } : {}),
+        };
       case "void":
         return { field: "result", void: true };
       case "teams":
@@ -381,6 +415,44 @@ function OverrideForm({
       )}
       {action === "winner" && (
         <TeamSelect label={t("form.winner")} teams={players} value={winner} onChange={setWinner} />
+      )}
+      {action === "winner" && scores.length > 0 && (
+        <label className="flex flex-col gap-1 text-sm">
+          {t("form.score")}
+          <select
+            className="min-h-11 rounded-lg border border-line bg-raised px-3 py-2 text-base text-fg tabular-nums"
+            value={score ? scoreKey : ""}
+            onChange={(e) => setScoreKey(e.target.value)}
+          >
+            <option value="">{t("form.noScore")}</option>
+            {scores.map((s) => (
+              <option key={formatScore(s)} value={formatScore(s)}>
+                {formatScore(s)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {action === "winner" && lineupGroups.length > 0 && (
+        <label className="flex flex-col gap-1 text-sm">
+          {t("form.mvp")}
+          <select
+            className="min-h-11 rounded-lg border border-line bg-raised px-3 py-2 text-base text-fg"
+            value={mvp ?? ""}
+            onChange={(e) => setMvpPlayerId(e.target.value ? Number(e.target.value) : null)}
+          >
+            <option value="">{t("form.noMvp")}</option>
+            {lineupGroups.map(({ side, players: teamPlayers }) => (
+              <optgroup key={side} label={selected?.[side]?.name ?? t("tbd")}>
+                {teamPlayers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.nickname}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </label>
       )}
       {action === "teams" && (
         <>

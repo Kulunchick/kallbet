@@ -321,6 +321,7 @@ pub async fn rekey_team(db: &SqlitePool, from: TeamId, to: TeamId) -> Result<(),
         "UPDATE matches SET team_a = ? WHERE team_a = ?",
         "UPDATE matches SET team_b = ? WHERE team_b = ?",
         "UPDATE matches SET winner = ? WHERE winner = ?",
+        "UPDATE match_lineups SET team_id = ? WHERE team_id = ?",
         "UPDATE predictions SET team_id = ? WHERE team_id = ?",
         "UPDATE picks SET team_id = ? WHERE team_id = ?",
         "UPDATE source_conflicts SET kept_winner = ? WHERE kept_winner = ?",
@@ -352,6 +353,7 @@ struct SettledMatchRow {
     score_a: Option<i64>,
     score_b: Option<i64>,
     actual_start: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     source: String,
 }
 
@@ -368,7 +370,8 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
         .execute(&mut *tx)
         .await?;
     let from_row: Option<SettledMatchRow> = sqlx::query_as(
-        "SELECT status, winner, score_a, score_b, actual_start, source FROM matches WHERE id = ?",
+        "SELECT status, winner, score_a, score_b, actual_start, finished_at, source \
+         FROM matches WHERE id = ?",
     )
     .bind(from)
     .fetch_optional(&mut *tx)
@@ -386,6 +389,9 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
             "UPDATE predictions SET match_id = ? WHERE match_id = ?",
             "UPDATE prediction_edit_windows SET match_id = ? WHERE match_id = ?",
             "UPDATE match_locks SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_lineups SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_player_stats SET match_id = ? WHERE match_id = ?",
+            "UPDATE match_detail_polls SET match_id = ? WHERE match_id = ?",
             "UPDATE source_conflicts SET match_id = ? WHERE match_id = ?",
             "UPDATE external_ids SET canonical_id = ? WHERE kind = 'match' AND canonical_id = ?",
             "UPDATE overrides SET match_id = ? WHERE match_id = ?",
@@ -415,6 +421,30 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
         return Ok(true);
     };
 
+    // Keep the canonical lineup as a unit when both Matches have one.
+    sqlx::query(
+        "UPDATE match_lineups SET match_id = ?1 WHERE match_id = ?2
+         AND NOT EXISTS (SELECT 1 FROM match_lineups WHERE match_id = ?1)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    // Keep the canonical series totals as a unit if both Matches have stats.
+    sqlx::query(
+        "UPDATE match_player_stats SET match_id = ?1 WHERE match_id = ?2
+         AND NOT EXISTS (SELECT 1 FROM match_player_stats WHERE match_id = ?1)",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE OR IGNORE match_detail_polls SET match_id = ? WHERE match_id = ?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+
     // Merging into an already-stored Match `to`: if `to` is unsettled and
     // `from` was settled by a fallback, copy `from`'s result onto `to` so
     // `after_primary` still detects any winner conflict before `save_snapshot`
@@ -424,13 +454,14 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
     {
         sqlx::query(
             "UPDATE matches SET status = ?, winner = ?, score_a = ?, score_b = ?, \
-               actual_start = COALESCE(actual_start, ?), source = ? WHERE id = ?",
+               actual_start = COALESCE(actual_start, ?), finished_at = ?, source = ? WHERE id = ?",
         )
         .bind(&from_row.status)
         .bind(from_row.winner)
         .bind(from_row.score_a)
         .bind(from_row.score_b)
         .bind(from_row.actual_start)
+        .bind(from_row.finished_at)
         .bind(&from_row.source)
         .bind(to)
         .execute(&mut *tx)
@@ -438,13 +469,18 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
     }
 
     sqlx::query(
-        "INSERT INTO predictions (league_id, match_id, user_id, team_id, updated_at, rationale_json) \
-         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json \
+        "INSERT INTO predictions (league_id, match_id, user_id, team_id, updated_at, rationale_json, \
+           score_a, score_b, mvp_player_id) \
+         SELECT league_id, ?, user_id, team_id, updated_at, rationale_json, score_a, score_b, \
+           mvp_player_id \
          FROM predictions WHERE match_id = ? \
          ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
            team_id = excluded.team_id, \
            updated_at = excluded.updated_at, \
-           rationale_json = excluded.rationale_json \
+           rationale_json = excluded.rationale_json, \
+           score_a = excluded.score_a, \
+           score_b = excluded.score_b, \
+           mvp_player_id = excluded.mvp_player_id \
          WHERE excluded.updated_at > predictions.updated_at",
     )
     .bind(to)
@@ -682,13 +718,16 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(rekey_match(&db, MatchId(-19), MatchId(2400579)).await.unwrap());
-
-        let local_left: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM matches WHERE id = -19")
-                .fetch_optional(&db)
+        assert!(
+            rekey_match(&db, MatchId(-19), MatchId(2400579))
                 .await
-                .unwrap();
+                .unwrap()
+        );
+
+        let local_left: Option<(i64,)> = sqlx::query_as("SELECT id FROM matches WHERE id = -19")
+            .fetch_optional(&db)
+            .await
+            .unwrap();
         assert!(local_left.is_none());
 
         let preds: Vec<(i64, i64)> = sqlx::query_as(

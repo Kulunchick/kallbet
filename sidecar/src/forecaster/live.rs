@@ -651,7 +651,12 @@ impl LiveForecaster {
     }
 
     /// The request [`Self::pairwise`] makes: no Match id, teams by key.
-    pub fn pairwise_request(&self, teams: [&str; 2], format: Format, cutoff: Instant) -> FeatureRequest {
+    pub fn pairwise_request(
+        &self,
+        teams: [&str; 2],
+        format: Format,
+        cutoff: Instant,
+    ) -> FeatureRequest {
         FeatureRequest {
             match_id: None,
             cutoff: cutoff.timestamp_micros(),
@@ -731,6 +736,8 @@ impl LiveForecaster {
             }
         };
         Ok(Some(Prediction {
+            score: None,
+            mvp_player_id: None,
             team_id: team.id,
             rationale: json!({
                 "summary": summary,

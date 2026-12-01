@@ -3,8 +3,17 @@
 //! Points are never stored: the Leaderboard is computed on read from the
 //! League's effective Match view and its Predictions, so a new result, or an
 //! Override (#13), is reflected the next time anyone looks.
+//!
+//! A Prediction has parts (#77): the winner pick, and optional parts that each
+//! have their own module with `validate` and `judge` (`exact_score`, `mvp_pick`).
+//! [`judge_prediction`] gives one [`Verdict`] per part; every
+//! correct part is one Point, times the Stage's Points multiplier.
 
-use super::{Match, MatchId, MatchStatus, TeamId, UserId};
+use chrono::{DateTime, Utc};
+
+use super::exact_score;
+use super::mvp_pick;
+use super::{Match, MatchId, MatchScore, MatchStatus, TeamId, UserId};
 
 /// What one Member's (possible) Prediction is worth on one Match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -28,7 +37,59 @@ impl Verdict {
     }
 }
 
-/// Judges `pick` against `game`'s result.
+/// A Prediction as scoring sees it: the winner pick and its optional parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pick {
+    pub team: TeamId,
+    /// The Exact Score, in the Match's team order as stored.
+    pub score: Option<MatchScore>,
+    pub mvp_player_id: Option<i64>,
+}
+
+/// The verdict on each part of one Member's (possible) Prediction on one
+/// Match. An optional part is `None` when the Match does not offer it (an
+/// Exact Score on a Bo1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Judgement {
+    pub winner: Verdict,
+    pub score: Option<Verdict>,
+    /// The MVP Pick.
+    pub mvp: Verdict,
+}
+
+impl Judgement {
+    /// Points before the Stage's multiplier: one per correct part.
+    pub fn points(&self) -> u32 {
+        self.winner.points() + self.score.map_or(0, Verdict::points) + self.mvp.points()
+    }
+}
+
+/// Judges every part of `pick` on `game` at `now`. `finished_at` is when the
+/// Match was first seen Finished (an optional part may wait for data after
+/// that). `mvp_override` is the League's `result` Override Match MVP, if set.
+pub fn judge_prediction(
+    game: &Match,
+    finished_at: Option<DateTime<Utc>>,
+    stats: &[mvp_pick::PlayerStats],
+    mvp_override: Option<i64>,
+    pick: Option<&Pick>,
+    now: DateTime<Utc>,
+) -> Judgement {
+    Judgement {
+        winner: judge(game, pick.map(|p| p.team)),
+        score: exact_score::judge(game, finished_at, pick, now),
+        mvp: mvp_pick::judge(
+            game,
+            finished_at,
+            stats,
+            mvp_override,
+            pick.and_then(|p| p.mvp_player_id),
+            now,
+        ),
+    }
+}
+
+/// Judges the winner pick `pick` against `game`'s result.
 pub fn judge(game: &Match, pick: Option<TeamId>) -> Verdict {
     if game.is_void() {
         return Verdict::Void;
@@ -47,7 +108,13 @@ pub fn judge(game: &Match, pick: Option<TeamId>) -> Verdict {
 #[derive(Debug, Clone, Copy)]
 pub struct ScoredMatch<'a> {
     pub game: &'a Match,
+    /// When the Match was first seen Finished (`SourcedMatch::finished_at`).
+    pub finished_at: Option<DateTime<Utc>>,
+    pub stats: &'a [mvp_pick::PlayerStats],
+    /// Match MVP set by a `result` Override in this League (#84).
+    pub mvp_override: Option<i64>,
     pub playoffs: bool,
+    /// The Stage's Points multiplier.
     pub points: u32,
 }
 
@@ -61,28 +128,35 @@ pub struct LeaderboardRow {
     pub points: u32,
     /// The part of `points` earned on Playoffs Matches.
     pub playoff_points: u32,
+    /// Correct winner picks.
     pub correct: u32,
-    /// Predictions on decided, non-Void Matches that were wrong.
+    /// Winner picks on decided, non-Void Matches that were wrong.
     pub wrong: u32,
+    /// Correct Exact Scores.
+    pub exact_scores: u32,
+    /// Correct MVP Picks.
+    pub mvps: u32,
 }
 
 impl LeaderboardRow {
-    /// Correct Predictions as a whole percentage of the Predictions made on
-    /// decided, non-Void Matches. `None` before there is any.
+    /// Correct winner picks as a whole percentage of the winner picks made on
+    /// decided, non-Void Matches (optional parts do not count). `None` before
+    /// there is any.
     pub fn percent_correct(&self) -> Option<u32> {
         let made = self.correct + self.wrong;
         (made > 0).then(|| (self.correct * 100 + made / 2) / made)
     }
 }
 
-/// Ranks `members` by Points over `games`. `pick_of(user, match)` is the
-/// team the Member predicted, if any. Pass a subset of `games` (e.g. one
+/// Ranks `members` by Points over `games` at `now`. `pick_of(user, match)`
+/// is the Member's Prediction, if any. Pass a subset of `games` (e.g. one
 /// match day) to get the Points gained over it. Rows come ordered by place,
 /// then by user id.
 pub fn leaderboard(
     members: &[UserId],
     games: &[ScoredMatch],
-    pick_of: impl Fn(UserId, MatchId) -> Option<TeamId>,
+    now: DateTime<Utc>,
+    pick_of: impl Fn(UserId, MatchId) -> Option<Pick>,
 ) -> Vec<LeaderboardRow> {
     let mut rows: Vec<LeaderboardRow> = members
         .iter()
@@ -94,18 +168,33 @@ pub fn leaderboard(
                 playoff_points: 0,
                 correct: 0,
                 wrong: 0,
+                exact_scores: 0,
+                mvps: 0,
             };
             for scored in games {
-                let verdict = judge(scored.game, pick_of(user_id, scored.game.id));
-                row.points += verdict.points() * scored.points;
+                let pick = pick_of(user_id, scored.game.id);
+                let judgement = judge_prediction(
+                    scored.game,
+                    scored.finished_at,
+                    scored.stats,
+                    scored.mvp_override,
+                    pick.as_ref(),
+                    now,
+                );
+                let points = judgement.points() * scored.points;
+                row.points += points;
                 if scored.playoffs {
-                    row.playoff_points += verdict.points() * scored.points;
+                    row.playoff_points += points;
                 }
-                match verdict {
+                match judgement.winner {
                     Verdict::Correct => row.correct += 1,
                     Verdict::Wrong => row.wrong += 1,
                     _ => {}
                 }
+                if judgement.score == Some(Verdict::Correct) {
+                    row.exact_scores += 1;
+                }
+                row.mvps += judgement.mvp.points();
             }
             row
         })
@@ -204,15 +293,22 @@ mod tests {
             .iter()
             .map(|(game, playoffs)| ScoredMatch {
                 game,
+                finished_at: None,
+                stats: &[],
+                mvp_override: None,
                 playoffs: *playoffs,
                 points: 1,
             })
             .collect();
-        leaderboard(&members, &games, |user, game| {
+        leaderboard(&members, &games, DateTime::UNIX_EPOCH, |user, game| {
             picks
                 .iter()
                 .find(|&&(u, g, _)| UserId(u) == user && MatchId(g) == game)
-                .map(|&(_, _, t)| TeamId(t))
+                .map(|&(_, _, t)| Pick {
+                    team: TeamId(t),
+                    score: None,
+                    mvp_player_id: None,
+                })
         })
     }
 
@@ -283,5 +379,52 @@ mod tests {
         let b = board(&[1], &games, &picks);
         assert_eq!((b[0].correct, b[0].wrong), (2, 1));
         assert_eq!(b[0].percent_correct(), Some(67));
+    }
+
+    #[test]
+    fn a_correct_exact_score_is_one_more_point_times_the_multiplier_and_counts_in_playoffs() {
+        let won_2_1 = |id| Match {
+            id: MatchId(id),
+            score: Some(MatchScore {
+                team_a: 2,
+                team_b: 1,
+            }),
+            ..game(MatchStatus::Finished, Some(10))
+        };
+        let (group, playoff) = (won_2_1(1), won_2_1(2));
+        let games = [
+            ScoredMatch {
+                game: &group,
+                finished_at: None,
+                stats: &[],
+                mvp_override: None,
+                playoffs: false,
+                points: 1,
+            },
+            ScoredMatch {
+                game: &playoff,
+                finished_at: None,
+                stats: &[],
+                mvp_override: None,
+                playoffs: true,
+                points: 2,
+            },
+        ];
+        let exact = Pick {
+            team: TeamId(10),
+            score: Some(MatchScore {
+                team_a: 2,
+                team_b: 1,
+            }),
+            mvp_player_id: None,
+        };
+        let b = leaderboard(&[UserId(1)], &games, DateTime::UNIX_EPOCH, |_, _| {
+            Some(exact)
+        });
+        // (1 + 1) x 1 + (1 + 1) x 2.
+        assert_eq!((b[0].points, b[0].playoff_points), (6, 4));
+        assert_eq!((b[0].correct, b[0].exact_scores), (2, 2));
+        // % correct is about winner picks only.
+        assert_eq!(b[0].percent_correct(), Some(100));
     }
 }

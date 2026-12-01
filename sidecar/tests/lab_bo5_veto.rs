@@ -298,7 +298,7 @@ fn cologne_bo5_record() -> HltvMatchRecord {
 
 fn heroic_sharks_bo1_record() -> HltvMatchRecord {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let html = read_file(&root.join("research/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
+    let html = read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394774-heroic-vs-sharks.html.gz")).unwrap();
     parse_match_page(
         2394774,
         "https://www.hltv.org/matches/2394774/heroic-vs-sharks-iem-cologne-major-2026-stage-1",
@@ -310,7 +310,7 @@ fn heroic_sharks_bo1_record() -> HltvMatchRecord {
 
 fn vitality_fut_bo3_record() -> HltvMatchRecord {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let html = read_file(&root.join("research/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
+    let html = read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
     parse_match_page(
         2394898,
         "https://www.hltv.org/matches/2394898/vitality-vs-fut-iem-cologne-major-2026",

@@ -11,11 +11,14 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::domain::effective_match::{self, EventView, LeagueOverrides};
+use crate::domain::effective_match::{self, EventView, LeagueOverrides, SourcedMatch};
 use crate::domain::lock_reveal::{self, MemberSpan, Outcome};
+use crate::domain::mvp_pick::PlayerStats;
+use crate::domain::scoring::{self, Judgement, Pick, ScoredMatch};
 use crate::domain::{MatchId, StageKind, StageOrdinal, UserId};
 use crate::store::events;
 use crate::store::leagues::{self, League, MemberProfile};
+use crate::store::match_details;
 use crate::store::overrides as store_overrides;
 use crate::store::pickems;
 use crate::store::predictions::{self, Prediction};
@@ -28,6 +31,7 @@ pub struct LeagueMatches {
     pub outcomes: HashMap<MatchId, Outcome>,
     pub edit_windows: HashMap<MatchId, (UserId, DateTime<Utc>)>,
     pub stage_points: HashMap<StageOrdinal, u32>,
+    player_stats: HashMap<MatchId, Vec<PlayerStats>>,
     /// Every Prediction in the League. Never send other Members' ones to a
     /// client before Reveal.
     pub predictions: Vec<Prediction>,
@@ -38,6 +42,9 @@ pub struct LeagueMatches {
     /// The League's hand-added Matches and Overrides in force (#13), already
     /// applied in `view`; for showing which fields are overridden.
     pub overrides: LeagueOverrides,
+    /// The moment of the evaluation: what scoring judges at (an optional
+    /// part of a Prediction may turn Void some time after the finish).
+    pub now: DateTime<Utc>,
 }
 
 impl LeagueMatches {
@@ -53,6 +60,41 @@ impl LeagueMatches {
         self.predictions
             .iter()
             .find(|p| p.match_id == id && p.user_id == user)
+    }
+
+    /// `user`'s Prediction on Match `id` as scoring sees it.
+    pub fn pick_of(&self, id: MatchId, user: UserId) -> Option<Pick> {
+        self.prediction_of(id, user).map(Prediction::pick)
+    }
+
+    pub fn player_stats(&self, id: MatchId) -> &[PlayerStats] {
+        self.player_stats.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn scored<'a>(&'a self, game: &'a SourcedMatch) -> ScoredMatch<'a> {
+        ScoredMatch {
+            game: &game.data,
+            finished_at: game.finished_at,
+            stats: self.player_stats(game.data.id),
+            mvp_override: game.mvp_override,
+            points: self.points_for(game.data.stage),
+            playoffs: self
+                .view
+                .stage(game.data.stage)
+                .is_some_and(|s| s.kind == StageKind::Playoffs),
+        }
+    }
+
+    /// Every part of `user`'s (possible) Prediction on `game`, judged now.
+    pub fn judge(&self, game: &SourcedMatch, user: UserId) -> Judgement {
+        scoring::judge_prediction(
+            &game.data,
+            game.finished_at,
+            self.player_stats(game.data.id),
+            game.mvp_override,
+            self.pick_of(game.data.id, user).as_ref(),
+            self.now,
+        )
     }
 }
 
@@ -184,9 +226,11 @@ pub async fn evaluate_in(
         outcomes,
         edit_windows,
         stage_points: points.into_iter().collect(),
+        player_stats: match_details::stats_for_event(db, league.event_id).await?,
         predictions,
         members,
         profiles: leagues::members(&mut *db, league.id).await?,
         overrides,
+        now,
     })
 }

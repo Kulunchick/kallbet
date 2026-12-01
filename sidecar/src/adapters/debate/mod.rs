@@ -107,11 +107,16 @@ fn reuse_key(dossier: &Dossier, step_pp: f64) -> Result<String> {
             "favourite": if p >= 0.5 { "team_a" } else { "team_b" },
         })
     });
+    let context: Vec<&Value> = dossier
+        .context
+        .iter()
+        .filter(|fact| fact.get("lineups").is_none())
+        .collect();
     let inputs = json!({
         "game": dossier.game,
         "signal": dossier.signal,
         "market": market,
-        "context": dossier.context,
+        "context": context,
     });
     Ok(crate::digest(&serde_json::to_vec(&inputs)?))
 }

@@ -7,12 +7,18 @@
 //! Reveal, everyone's Predictions (#6); #7 adds the Points of the caller's
 //! Prediction. Never put another Member's Prediction in it before Reveal.
 //!
+//! Optional parts of a Prediction (#77; the Exact Score of #79, the MVP Pick
+//! of #82) ride on it:
+//! the caller's own in `my_<part>` and `my_<part>_result`, other Members' in
+//! the revealed Prediction as `<part>` and `<part>_result`, built only in
+//! [`predictions_view`]. A part a Match does not offer has a `null` result.
+//!
 //! A Bot User is shown another view of the same Match (ADR-0003's
 //! amendment): to it the Match is open until Hard Lock, and until then it is
 //! shown no revealed Prediction, even after the humans' early Reveal. It can
 //! still change its own pick, so it must not see anyone else's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, State};
 use axum::routing::get;
@@ -22,9 +28,12 @@ use serde::Serialize;
 
 use crate::api::leagues::require_member;
 use crate::auth::session::CurrentUser;
+use crate::domain::effective_match::SourcedMatch;
+use crate::domain::exact_score;
 use crate::domain::lock_reveal::Outcome;
+use crate::domain::mvp_pick;
 use crate::domain::rationale::Rationale;
-use crate::domain::scoring::{self, Verdict};
+use crate::domain::scoring::Verdict;
 use crate::domain::{
     DataSourceKind, Event, LeagueId, MatchFormat, MatchId, MatchPlacement, MatchScore, MatchStatus,
     StageKind, StageOrdinal, TeamId, User, UserId,
@@ -32,6 +41,7 @@ use crate::domain::{
 use crate::error::ApiResult;
 use crate::league_matches::{self, LeagueMatches};
 use crate::state::AppState;
+use crate::store::predictions::Prediction;
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/leagues/{id}/matches", get(list))
@@ -180,26 +190,46 @@ pub struct RevealedPrediction {
     /// #23: the Prediction's Rationale, if it has one. Shown only here, with
     /// the revealed Prediction, so it is hidden exactly as the pick is.
     pub rationale: Option<Rationale>,
+    /// #79: the Exact Score, as the Match's sides show it; `null` without one.
+    pub score: Option<MatchScore>,
+    /// How the Exact Score scored (`pending` until decided); `null` on a
+    /// Match that offers none (a Bo1).
+    pub score_result: Option<Verdict>,
+    /// #82: the MVP Pick, an HLTV player id; `null` without one.
+    pub mvp_player_id: Option<i64>,
+    /// The picked player's nickname (known even after he left the lineup).
+    pub mvp_nickname: Option<String>,
+    /// How the MVP Pick scored.
+    pub mvp_result: Verdict,
+}
+
+/// A Prediction's Exact Score as `game`'s current sides show it.
+fn score_of(game: &SourcedMatch, prediction: &Prediction) -> Option<MatchScore> {
+    prediction
+        .score
+        .map(|score| exact_score::oriented(&game.data, prediction.team_id, score))
 }
 
 /// What `viewer` may see of the Predictions of a Match. A Bot User is shown
 /// the revealed ones only from Hard Lock on (`blind` until then).
 fn predictions_view(
     matches: &LeagueMatches,
-    game: MatchId,
+    game: &SourcedMatch,
     outcome: &Outcome,
     viewer: &User,
+    nicknames: &HashMap<i64, String>,
 ) -> PredictionsView {
     let made: Vec<_> = matches
         .predictions
         .iter()
-        .filter(|p| p.match_id == game && outcome.eligible.contains(&p.user_id))
+        .filter(|p| p.match_id == game.data.id && outcome.eligible.contains(&p.user_id))
         .collect();
     let blind = viewer.is_bot && !outcome.is_hard_locked();
     let revealed = (outcome.is_revealed() && !blind).then(|| {
         made.iter()
             .filter_map(|p| {
                 let member = matches.profiles.iter().find(|m| m.user_id == p.user_id)?;
+                let judgement = matches.judge(game, p.user_id);
                 Some(RevealedPrediction {
                     user_id: p.user_id,
                     nickname: member.nickname.clone(),
@@ -208,6 +238,11 @@ fn predictions_view(
                     is_bot: member.is_bot,
                     preliminary: member.is_bot && !outcome.is_hard_locked(),
                     rationale: p.rationale.clone(),
+                    score: score_of(game, p),
+                    score_result: judgement.score,
+                    mvp_player_id: p.mvp_player_id,
+                    mvp_nickname: p.mvp_player_id.and_then(|id| nicknames.get(&id).cloned()),
+                    mvp_result: judgement.mvp,
                 })
             })
             .collect()
@@ -227,6 +262,11 @@ pub struct MatchCard {
     /// `null` while the team is still to be decided.
     pub team_a: Option<TeamView>,
     pub team_b: Option<TeamView>,
+    /// #81: the announced lineups of the Match's current teams; `null` until
+    /// known (and always for a Match HLTV does not know: local id, by hand).
+    pub lineups: Option<MatchLineups>,
+    /// Every player tied for the highest series Rating on a finished Match.
+    pub mvp: Option<Vec<MatchMvp>>,
     pub format: MatchFormat,
     /// A Playoffs Match's slot within its round (its group's
     /// `rounds_before_final`): the winners of slots 2n and 2n+1 meet in slot
@@ -240,11 +280,25 @@ pub struct MatchCard {
     pub lock: LockView,
     /// The team the caller picked, if any.
     pub my_prediction: Option<TeamId>,
+    /// #79: the caller's Exact Score, as the Match's sides show it.
+    pub my_score: Option<MatchScore>,
+    /// #82: my MVP Pick, an HLTV player id (kept even if he left the lineup).
+    pub my_mvp_player_id: Option<i64>,
+    pub my_mvp_nickname: Option<String>,
+    /// `true` when my MVP Pick is no longer in the announced lineup: the pick
+    /// stays, the card warns, and I can re-pick while the Match is open.
+    pub my_mvp_left_lineup: bool,
     /// #6: "N of M predicted" and, once revealed, everyone's Predictions.
     pub predictions: PredictionsView,
-    /// #7: how my Prediction scored: `pending` until the result is in, then
+    /// #7: how my winner pick scored: `pending` until the result is in, then
     /// `correct`, `wrong`, `missing` or `void`.
     pub my_result: Verdict,
+    /// #79: how my Exact Score scored, the same way; `null` on a Match that
+    /// offers none (a Bo1).
+    pub my_score_result: Option<Verdict>,
+    /// How my MVP Pick scored.
+    pub my_mvp_result: Verdict,
+    /// Every correct part's Point, times the Stage's Points multiplier.
     pub my_points: u32,
     /// Data freshness: where the data came from and when it was fetched.
     /// `null` for a Match a League Admin added by hand (#13).
@@ -256,18 +310,74 @@ pub struct MatchCard {
     pub added_by_hand: bool,
 }
 
+#[derive(Serialize)]
+pub struct MatchMvp {
+    pub id: i64,
+    pub nickname: String,
+    /// HLTV series Rating; `null` when set by a `result` Override (#84).
+    pub rating: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct MatchLineups {
+    pub team_a: Vec<crate::ports::LineupPlayer>,
+    pub team_b: Vec<crate::ports::LineupPlayer>,
+}
+
+impl MatchLineups {
+    /// The lineups of `game`'s current teams from the stored ones of the
+    /// Match; `None` unless both teams have one. A teams Override that puts
+    /// other teams on the Match leaves it without lineups.
+    pub fn of(
+        game: &crate::domain::Match,
+        stored: Option<&HashMap<TeamId, Vec<crate::ports::LineupPlayer>>>,
+    ) -> Option<MatchLineups> {
+        let stored = stored?;
+        Some(MatchLineups {
+            team_a: stored.get(&game.team_a?)?.clone(),
+            team_b: stored.get(&game.team_b?)?.clone(),
+        })
+    }
+
+    /// The ids of the ten players an MVP Pick may name.
+    pub fn player_ids(&self) -> Vec<i64> {
+        self.team_a
+            .iter()
+            .chain(&self.team_b)
+            .map(|p| p.id)
+            .collect()
+    }
+}
+
 async fn list(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<LeagueId>,
 ) -> ApiResult<Json<MatchesView>> {
     let (league, _) = require_member(&state, &user, id).await?;
-    let matches = league_matches::evaluate(&state.db, &league, state.clock.now()).await?;
-    Ok(Json(view_for(&matches, &user)))
+    let mut tx = crate::db::begin_write(&state.db).await?;
+    let matches = league_matches::evaluate_in(&mut tx, &league, state.clock.now()).await?;
+    let lineups = crate::store::match_details::lineups_for_event(&mut tx, league.event_id).await?;
+    let picked: Vec<i64> = matches
+        .predictions
+        .iter()
+        .filter_map(|p| p.mvp_player_id)
+        .chain(matches.view.matches.iter().filter_map(|m| m.mvp_override))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let nicknames = crate::store::match_details::nicknames(&mut tx, &picked).await?;
+    tx.commit().await?;
+    Ok(Json(view_for(&matches, &user, &lineups, &nicknames)))
 }
 
 /// Builds the Matches view of `viewer`: a human Member's, or a Bot User's.
-pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
+pub fn view_for(
+    matches: &LeagueMatches,
+    viewer: &User,
+    lineups: &crate::store::match_details::EventLineups,
+    nicknames: &HashMap<i64, String>,
+) -> MatchesView {
     let view = &matches.view;
     let team = |id: Option<TeamId>| {
         id.map(|id| TeamView {
@@ -293,10 +403,43 @@ pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
             let key = GroupKey::of(game.placement);
             let added = matches.overrides.is_added(game.id);
             let outcome = matches.outcome(game.id).cloned().unwrap_or_default();
-            let verdict = scoring::judge(
-                game,
-                matches.prediction_of(game.id, viewer.id).map(|p| p.team_id),
-            );
+            let judgement = matches.judge(m, viewer.id);
+            let mine = matches.prediction_of(game.id, viewer.id);
+            let lineup = MatchLineups::of(game, lineups.get(&game.id));
+            let stats = matches.player_stats(game.id);
+            let mvp = if game.status == MatchStatus::Finished && !game.is_void() {
+                if let Some(id) = m.mvp_override {
+                    Some(vec![MatchMvp {
+                        id,
+                        nickname: nicknames
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_else(|| id.to_string()),
+                        rating: None,
+                    }])
+                } else {
+                    mvp_pick::top_rating(stats).map(|rating| {
+                        stats
+                            .iter()
+                            .filter(|p| p.maps_played > 0 && p.rating == rating)
+                            .map(|p| MatchMvp {
+                                id: p.id,
+                                nickname: p.nickname.clone(),
+                                rating: Some(rating),
+                            })
+                            .collect()
+                    })
+                }
+            } else {
+                None
+            };
+            let my_mvp = mine.and_then(|p| p.mvp_player_id);
+            let my_mvp_left_lineup = my_mvp.is_some_and(|player| {
+                mvp_pick::left_lineup(
+                    lineup.as_ref().map(MatchLineups::player_ids).as_deref(),
+                    player,
+                )
+            });
             groups
                 .entry((key.order(), key))
                 .or_default()
@@ -304,6 +447,8 @@ pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
                     id: game.id,
                     team_a: team(game.team_a),
                     team_b: team(game.team_b),
+                    lineups: lineup,
+                    mvp,
                     format: game.format,
                     bracket_slot: match game.placement {
                         MatchPlacement::Playoffs { slot, .. } => Some(slot),
@@ -319,12 +464,16 @@ pub fn view_for(matches: &LeagueMatches, viewer: &User) -> MatchesView {
                     } else {
                         LockView::of_human(matches, game.id, &outcome, viewer.id)
                     },
-                    my_prediction: matches
-                        .prediction_of(game.id, viewer.id)
-                        .map(|p| p.team_id),
-                    predictions: predictions_view(matches, game.id, &outcome, viewer),
-                    my_result: verdict,
-                    my_points: verdict.points() * matches.points_for(game.stage),
+                    my_prediction: mine.map(|p| p.team_id),
+                    my_score: mine.and_then(|p| score_of(m, p)),
+                    my_mvp_player_id: my_mvp,
+                    my_mvp_nickname: my_mvp.and_then(|id| nicknames.get(&id).cloned()),
+                    my_mvp_left_lineup,
+                    predictions: predictions_view(matches, m, &outcome, viewer, nicknames),
+                    my_result: judgement.winner,
+                    my_score_result: judgement.score,
+                    my_mvp_result: judgement.mvp,
+                    my_points: judgement.points() * matches.points_for(game.stage),
                     source: (!added).then_some(m.source),
                     updated_at: m.updated_at,
                     overridden: matches.overrides.of(game.id).fields(),

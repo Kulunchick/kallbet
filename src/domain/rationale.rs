@@ -20,6 +20,11 @@ pub const EVIDENCE_URL_MAX: usize = 512;
 pub struct Rationale {
     /// Estimated win probability of the picked team, `0.0..=1.0`.
     pub p_win: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_score: Option<f64>,
+    /// Form rating (decayed series HLTV rating) of the chosen Match MVP, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mvp_form: Option<f64>,
     /// The pick goes against the market favourite.
     #[serde(default)]
     pub override_market: bool,
@@ -95,6 +100,12 @@ impl Rationale {
         let invalid = |why: &str| Err(InvalidRationale(why.into()));
         if !(0.0..=1.0).contains(&self.p_win) {
             return invalid("p_win out of 0..=1");
+        }
+        if self.p_score.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+            return invalid("p_score out of 0..=1");
+        }
+        if self.mvp_form.is_some_and(|f| !(0.0..=5.0).contains(&f)) {
+            return invalid("mvp_form out of 0..=5");
         }
         if self.summary.texts().next().is_none() {
             return invalid("summary has no language");

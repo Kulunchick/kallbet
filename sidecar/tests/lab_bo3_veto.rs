@@ -104,7 +104,7 @@ fn bo3_veto_simulation_respects_equal_maps_uniform_weights_symmetry_and_veto_hab
 
 fn vitality_fut_record() -> kallbet_ai::adapters::hltv_research::archive::HltvMatchRecord {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let html = read_file(&root.join("research/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
+    let html = read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
     parse_match_page(
         2394898,
         "https://www.hltv.org/matches/2394898/vitality-vs-fut-iem-cologne-major-2026",
@@ -126,7 +126,7 @@ fn stage3_with_bo3_veto(raw_only: bool) -> tempfile::TempDir {
     std::fs::write(hltv_dir.join("manifest.json"), br#"{"version":1}"#).unwrap();
     if raw_only {
         std::fs::copy(
-            root.join("research/hltv-match-2394898-vitality-vs-fut.html.gz"),
+            root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394898-vitality-vs-fut.html.gz"),
             matches_dir.join("hltv-match-2394898-vitality-vs-fut.html.gz"),
         )
         .unwrap();

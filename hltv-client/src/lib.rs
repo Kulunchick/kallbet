@@ -30,6 +30,7 @@ pub mod budget;
 pub mod guard;
 #[cfg(feature = "impersonate")]
 pub mod impersonate;
+pub mod match_page;
 pub mod memory;
 pub mod pacing;
 pub mod stop;

@@ -20,6 +20,9 @@ export type FactorKind = (typeof FACTOR_KINDS)[number];
 export type Rationale = {
   /** Estimated win probability of the picked team, 0..1. */
   p_win: number;
+  p_score?: number;
+  /** Form rating (decayed HLTV rating) of the chosen Match MVP, if any. */
+  mvp_form?: number;
   /** The pick goes against the market favourite. */
   override_market: boolean;
   /** The author's own draft flag: an early analysis. */
@@ -58,6 +61,12 @@ export function summaryFor(
 export function winPercent(p: number): number | null {
   if (!Number.isFinite(p) || p < 0 || p > 1) return null;
   return Math.round(p * 100);
+}
+
+/** Format an MVP form rating to two decimal places; `null` if absent or out of range. */
+export function mvpFormRating(form: number | null | undefined): string | null {
+  if (form == null || !Number.isFinite(form) || form < 0 || form > 5) return null;
+  return form.toFixed(2);
 }
 
 /**

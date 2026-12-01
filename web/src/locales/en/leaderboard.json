@@ -8,8 +8,10 @@
   "points": "Points",
   "playoffPoints": "Playoffs",
   "percent": "Correct",
+  "exactScores": "Exact Scores",
+  "mvps": "Correct MVP Picks",
   "you": "You",
-  "hint": "Each correct Prediction earns 1 Point. Void Matches count for nothing. Playoffs shows the Points earned in the Playoffs.",
+  "hint": "Each correct Prediction earns 1 Point, and a correct Exact Score 1 more, times the Stage's multiplier. Void Matches count for nothing. Playoffs shows the Points earned in the Playoffs; Correct counts winner picks only.",
   "errors": {
     "not_found": "This League was not found."
   }

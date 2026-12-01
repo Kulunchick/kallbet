@@ -70,14 +70,26 @@ struct Group {
     matches: Vec<Card>,
 }
 #[derive(Deserialize)]
+struct LineupPlayer {
+    id: i64,
+}
+#[derive(Deserialize)]
+struct CardLineups {
+    team_a: Vec<LineupPlayer>,
+    team_b: Vec<LineupPlayer>,
+}
+#[derive(Deserialize)]
 struct Card {
     id: i64,
     team_a: Option<Team>,
     team_b: Option<Team>,
+    lineups: Option<CardLineups>,
     format: Format,
     scheduled_start: Option<Instant>,
     lock: Lock,
     my_prediction: Option<i64>,
+    #[serde(default)]
+    my_mvp_left_lineup: bool,
 }
 #[derive(Deserialize)]
 struct RawMatchesView {
@@ -166,6 +178,14 @@ impl LeaguePlatform for HttpPlatform {
             .collect())
     }
     async fn matches(&self, token: &str, league: i64) -> Result<Vec<(Match, bool)>> {
+        Ok(self
+            .match_cards(token, league)
+            .await?
+            .into_iter()
+            .map(|c| (c.game, c.has_pick))
+            .collect())
+    }
+    async fn match_cards(&self, token: &str, league: i64) -> Result<Vec<MatchCard>> {
         let view = send(
             self.client
                 .get(self.url(&format!("leagues/{league}/matches")))
@@ -181,8 +201,8 @@ impl LeaguePlatform for HttpPlatform {
             .flat_map(|g| g.matches)
             .filter(|m| m.lock.can_predict)
             .filter_map(|m| {
-                Some((
-                    Match {
+                Some(MatchCard {
+                    game: Match {
                         id: m.id,
                         event_id: view.event.id,
                         team_a: m.team_a?,
@@ -190,8 +210,13 @@ impl LeaguePlatform for HttpPlatform {
                         format: m.format,
                         scheduled_start: m.scheduled_start,
                     },
-                    m.my_prediction.is_some(),
-                ))
+                    has_pick: m.my_prediction.is_some(),
+                    lineups: m.lineups.map(|l| MatchLineups {
+                        team_a: l.team_a.into_iter().map(|p| p.id).collect(),
+                        team_b: l.team_b.into_iter().map(|p| p.id).collect(),
+                    }),
+                    mvp_left_lineup: m.my_mvp_left_lineup,
+                })
             })
             .collect())
     }

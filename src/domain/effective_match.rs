@@ -10,8 +10,10 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 
+use super::exact_score;
 use super::{
-    DataSourceKind, Event, Match, MatchId, MatchStatus, Stage, StageOrdinal, Team, TeamId,
+    DataSourceKind, Event, Match, MatchId, MatchScore, MatchStatus, Stage, StageOrdinal, Team,
+    TeamId,
 };
 
 /// A Match and where its data came from.
@@ -22,6 +24,13 @@ pub struct SourcedMatch {
     pub source: DataSourceKind,
     /// When KallBet last fetched it successfully: the data freshness.
     pub updated_at: DateTime<Utc>,
+    /// When KallBet first saw it Finished (or, in the effective view, when a
+    /// `result` Override made it Finished); `None` while it is not. An
+    /// optional part of a Prediction waits for its data from here (#79).
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Match MVP set by a `result` Override in this League (#84); `None`
+    /// means HLTV's series ratings apply.
+    pub mvp_override: Option<i64>,
 }
 
 /// One Event's tournament data as one League sees it (or, before
@@ -54,8 +63,14 @@ impl EventView {
 /// A result set by Override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultOverride {
-    /// The Match is Finished and this team won.
-    Winner(TeamId),
+    /// The Match is Finished and `team` won, with this map score (#79; in
+    /// favour of `team`, `domain::exact_score::validate`) and Match MVP (#84;
+    /// a player of the Match's lineups, `domain::mvp_pick::validate`) if set.
+    Winner {
+        team: TeamId,
+        score: Option<MatchScore>,
+        mvp_player_id: Option<i64>,
+    },
     /// The Match is Void (counts for nothing).
     Void,
 }
@@ -102,6 +117,9 @@ impl Field {
 pub struct MatchOverrides {
     pub scheduled_start: Option<DateTime<Utc>>,
     pub result: Option<ResultOverride>,
+    /// When the `result` Override in force was set: a Match it makes
+    /// Finished is Finished from then on.
+    pub result_at: Option<DateTime<Utc>>,
     /// `(team_a, team_b)`.
     pub teams: Option<(TeamId, TeamId)>,
     pub hidden: bool,
@@ -158,7 +176,9 @@ impl LeagueOverrides {
 ///   Source reported keeps its side: the record is the same, only which
 ///   team is on that side was wrong.
 /// - A result Override makes the Match Finished with that winner, or Void
-///   (Cancelled). The score is dropped unless it agrees with the winner.
+///   (Cancelled). Its map score (#79) replaces the Data Sources' one, read
+///   with the larger number on the winner's side; without one, the Data
+///   Sources' score is dropped unless it agrees with the winner.
 pub fn apply(base: &Match, overrides: &MatchOverrides) -> Match {
     let mut game = base.clone();
     if let Some(start) = overrides.scheduled_start {
@@ -176,8 +196,10 @@ pub fn apply(base: &Match, overrides: &MatchOverrides) -> Match {
     match overrides.result {
         // A winner must play the Match: a result Override whose winner a
         // later teams Override (or source update) took out is not applied.
-        Some(ResultOverride::Winner(team)) if game.teams().contains(&Some(team)) => {
-            if game.winner != Some(team) || game.status != MatchStatus::Finished {
+        Some(ResultOverride::Winner { team, score, .. }) if game.teams().contains(&Some(team)) => {
+            if let Some(score) = score {
+                game.score = Some(exact_score::oriented(&game, team, score));
+            } else if game.winner != Some(team) || game.status != MatchStatus::Finished {
                 game.score = None;
             }
             game.status = MatchStatus::Finished;
@@ -188,11 +210,14 @@ pub fn apply(base: &Match, overrides: &MatchOverrides) -> Match {
             game.winner = None;
             game.score = None;
         }
-        Some(ResultOverride::Winner(_)) | None => {}
+        Some(ResultOverride::Winner { .. }) | None => {}
     }
     // The same rule for a source winner (inconsistent data): the result is
     // absent, so the Match is undecided rather than won by a non-player.
-    if game.winner.is_some_and(|w| !game.teams().contains(&Some(w))) {
+    if game
+        .winner
+        .is_some_and(|w| !game.teams().contains(&Some(w)))
+    {
         game.winner = None;
         game.score = None;
         if game.status == MatchStatus::Finished {
@@ -218,7 +243,23 @@ pub fn with_hidden(base: EventView, overrides: &LeagueOverrides) -> EventView {
     let mut view = base;
     view.matches.extend(overrides.added.iter().cloned());
     for m in &mut view.matches {
-        m.data = apply(&m.data, &overrides.of(m.data.id));
+        let o = overrides.of(m.data.id);
+        m.data = apply(&m.data, &o);
+        if m.data.status == MatchStatus::Finished
+            && matches!(o.result, Some(ResultOverride::Winner { .. }))
+        {
+            m.finished_at = m.finished_at.or(o.result_at);
+        }
+        m.mvp_override = match o.result {
+            Some(ResultOverride::Winner {
+                team,
+                mvp_player_id,
+                ..
+            }) if m.data.status == MatchStatus::Finished && m.data.winner == Some(team) => {
+                mvp_player_id
+            }
+            _ => None,
+        };
     }
     view.matches.sort_by_key(|m| m.data.id);
     view

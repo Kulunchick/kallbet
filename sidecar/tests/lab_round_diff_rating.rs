@@ -22,7 +22,7 @@ async fn run(scores: Option<(u32, u32)>, offset: Duration, hide_prior: bool) -> 
     }
     if let Some((winner, loser)) = scores {
         let html =
-            read_file(&root.join("research/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
+            read_file(&root.join("../../../hltv-client/tests/fixtures/match/hltv-match-2394898-vitality-vs-fut.html.gz")).unwrap();
         let mut record = parse_match_page(
             2394898,
             "https://www.hltv.org/matches/2394898/vitality-vs-fut-iem-cologne-major-2026",

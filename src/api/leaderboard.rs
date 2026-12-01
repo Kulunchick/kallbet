@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::api::leagues::require_member;
 use crate::auth::session::CurrentUser;
 use crate::domain::scoring::{self, LeaderboardRow, ScoredMatch};
-use crate::domain::{LeagueId, StageKind, UserId};
+use crate::domain::{LeagueId, UserId};
 use crate::error::ApiResult;
 use crate::league_matches::{self, LeagueMatches};
 use crate::state::AppState;
@@ -32,17 +32,10 @@ pub fn ranking(matches: &LeagueMatches, members: &[UserId]) -> Vec<LeaderboardRo
         .view
         .matches
         .iter()
-        .map(|m| ScoredMatch {
-            game: &m.data,
-            points: matches.points_for(m.data.stage),
-            playoffs: matches
-                .view
-                .stage(m.data.stage)
-                .is_some_and(|s| s.kind == StageKind::Playoffs),
-        })
+        .map(|m| matches.scored(m))
         .collect();
-    scoring::leaderboard(members, &games, |user, game| {
-        matches.prediction_of(game, user).map(|p| p.team_id)
+    scoring::leaderboard(members, &games, matches.now, |user, game| {
+        matches.pick_of(game, user)
     })
 }
 
@@ -60,9 +53,12 @@ struct Row {
     avatar_url: Option<String>,
     points: u32,
     playoff_points: u32,
-    /// Correct Predictions as a % of those made on decided, non-Void
+    /// Correct winner picks as a % of those made on decided, non-Void
     /// Matches; `null` while there are none.
     percent_correct: Option<u32>,
+    /// #79: correct Exact Scores.
+    exact_scores: u32,
+    mvps: u32,
 }
 
 async fn show(
@@ -87,6 +83,8 @@ async fn show(
                 points: s.points,
                 playoff_points: s.playoff_points,
                 percent_correct: s.percent_correct(),
+                exact_scores: s.exact_scores,
+                mvps: s.mvps,
             })
         })
         .collect();

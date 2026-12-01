@@ -82,6 +82,8 @@ async fn an_early_draft_then_the_debate_before_hard_lock_overturns_a_close_favou
     l.human_reveals().await;
     let draft = l.bot_pick().await;
     assert_eq!(draft["team_id"], vitality);
+    assert_eq!(draft["score"], json!({"team_a": 2, "team_b": 0}));
+    assert!(draft["rationale"]["p_score"].as_f64().unwrap() > 0.0);
     assert_eq!(
         draft["preliminary"], true,
         "the bot may still change its pick"
@@ -118,6 +120,8 @@ async fn an_early_draft_then_the_debate_before_hard_lock_overturns_a_close_favou
         pick["team_id"], mouz,
         "the 52/48 favourite is overturned: {pick}"
     );
+    assert_eq!(pick["score"], json!({"team_a": 0, "team_b": 2}));
+    assert!(pick["rationale"]["p_score"].as_f64().unwrap() > 0.0);
     let rationale = &pick["rationale"];
     assert_eq!(rationale["override_market"], true);
     assert_eq!(rationale["preliminary"], false, "the final analysis");

@@ -6,7 +6,11 @@
 //!   and the hidden Matches.
 //! - `POST /api/leagues/{id}/matches/{match_id}/overrides` (admins) with
 //!   `{"field": "scheduled_start", "scheduled_start": ts}`,
-//!   `{"field": "result", "winner": team_id}`, `{"field": "result", "void": true}`,
+//!   `{"field": "result", "winner": team_id, "score"?: {team_a, team_b}, "mvp_player_id"?: id}`
+//!   (#79: the map score, in the Match's team order, in the winner's
+//!   favour and possible for the format; #84: the Match MVP, a player in the
+//!   Match's announced lineups; else `override_invalid`),
+//!   `{"field": "result", "void": true}`,
 //!   `{"field": "teams", "team_a": id, "team_b": id}` or `{"field": "hidden"}`
 //!   → 201 [`EntryView`]. A newer Override of the same field replaces the
 //!   older one; the history keeps both.
@@ -27,6 +31,8 @@
 //! Nothing here writes global data: a "team mapping fix" is a teams
 //! Override in this League's effective view, never `external_ids::set_manual`.
 
+use std::collections::{BTreeSet, HashMap};
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -36,14 +42,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
 use crate::api::leagues::{require_admin, require_member, require_writable};
-use crate::api::matches::TeamView;
+use crate::api::matches::{MatchLineups, TeamView};
 use crate::auth::session::CurrentUser;
 use crate::db;
 use crate::domain::effective_match::EventView;
+use crate::domain::{exact_score, mvp_pick};
 use crate::domain::{
-    DataSourceKind, LeagueId, Match, MatchFormat, MatchId, MatchPlacement, MatchStatus, StageKind,
-    StageOrdinal,
-    TeamId, UserId,
+    DataSourceKind, LeagueId, Match, MatchFormat, MatchId, MatchPlacement, MatchScore, MatchStatus,
+    StageKind, StageOrdinal, TeamId, UserId,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::league_matches;
@@ -52,7 +58,7 @@ use crate::sources::fallback::mapping::IdKind;
 use crate::state::AppState;
 use crate::store::leagues::League;
 use crate::store::overrides::{self, Entry, Field, NewEntry};
-use crate::store::{events, external_ids};
+use crate::store::{events, external_ids, match_details};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -104,6 +110,11 @@ pub struct EntryView {
     /// The value set (`null` fields are not part of this Override).
     pub scheduled_start: Option<DateTime<Utc>>,
     pub winner: Option<TeamView>,
+    /// #79: the map score a result Override sets, in the Match's team order.
+    pub score: Option<MatchScore>,
+    /// #84: the Match MVP a result Override sets, an HLTV player id.
+    pub mvp_player_id: Option<i64>,
+    pub mvp_nickname: Option<String>,
     /// A result Override that makes the Match Void.
     pub void: bool,
     pub team_a: Option<TeamView>,
@@ -145,7 +156,7 @@ fn match_ref(view: &EventView, game: &Match) -> MatchRef {
     }
 }
 
-fn entry_view(view: &EventView, entry: &Entry) -> EntryView {
+fn entry_view(view: &EventView, entry: &Entry, nicknames: &HashMap<i64, String>) -> EntryView {
     let has_value = !entry.cleared;
     EntryView {
         id: entry.id,
@@ -157,6 +168,11 @@ fn entry_view(view: &EventView, entry: &Entry) -> EntryView {
         cleared: entry.cleared,
         scheduled_start: entry.scheduled_start,
         winner: entry.winner.map(|t| team_view(view, t)),
+        score: entry.score,
+        mvp_player_id: entry.mvp_player_id,
+        mvp_nickname: entry
+            .mvp_player_id
+            .and_then(|id| nicknames.get(&id).cloned()),
         void: has_value && entry.field == Field::Result && entry.winner.is_none(),
         team_a: entry.team_a.map(|t| team_view(view, t)),
         team_b: entry.team_b.map(|t| team_view(view, t)),
@@ -174,11 +190,22 @@ async fn list(
     Path(id): Path<LeagueId>,
 ) -> ApiResult<Json<OverridesView>> {
     let (league, _) = require_member(&state, &user, id).await?;
-    let (view, active) =
-        league_matches::admin_view(&mut *state.db.acquire().await?, &league).await?;
-    let history = overrides::history(&state.db, league.id).await?;
+    let mut conn = state.db.acquire().await?;
+    let (view, active) = league_matches::admin_view(&mut conn, &league).await?;
+    let history = overrides::history(&mut *conn, league.id).await?;
+    let mvp_ids: Vec<i64> = history
+        .iter()
+        .filter_map(|e| e.mvp_player_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let nicknames = match_details::nicknames(&mut conn, &mvp_ids).await?;
     Ok(Json(OverridesView {
-        entries: history.iter().rev().map(|e| entry_view(&view, e)).collect(),
+        entries: history
+            .iter()
+            .rev()
+            .map(|e| entry_view(&view, e, &nicknames))
+            .collect(),
         teams: view.teams.iter().map(|t| team_view(&view, t.id)).collect(),
         stages: view
             .stages
@@ -209,6 +236,10 @@ enum Body {
         winner: Option<TeamId>,
         #[serde(default)]
         void: bool,
+        #[serde(default)]
+        score: Option<MatchScore>,
+        #[serde(default)]
+        mvp_player_id: Option<i64>,
     },
     Teams {
         team_a: TeamId,
@@ -280,7 +311,13 @@ async fn create(
         let body: Body = serde_json::from_value(body)
             .map_err(|_| ApiError::unprocessable("override_invalid"))?;
         let game = &view.match_by_id(match_id).expect("checked").data;
-        let (field, entry) = new_entry(&view, game, body)?;
+        let lineup_ids = if matches!(body, Body::Result { mvp_player_id: Some(_), .. }) {
+            let stored = match_details::lineups_for_match(db, match_id).await?;
+            MatchLineups::of(game, Some(&stored)).map(|l| l.player_ids())
+        } else {
+            None
+        };
+        let (field, entry) = new_entry(&view, game, lineup_ids.as_deref(), body)?;
         let entry_id =
             overrides::record(&mut *db, league.id, match_id, field, &entry, user.id, now).await?;
         league_matches::evaluate_in(db, &league, now).await?;
@@ -292,7 +329,12 @@ async fn create(
 }
 
 /// The history entry a request body asks for, validated against the Match.
-fn new_entry(view: &EventView, game: &Match, body: Body) -> ApiResult<(Field, NewEntry)> {
+fn new_entry(
+    view: &EventView,
+    game: &Match,
+    lineup_ids: Option<&[i64]>,
+    body: Body,
+) -> ApiResult<(Field, NewEntry)> {
     Ok(match body {
         Body::ScheduledStart { scheduled_start } => (
             Field::ScheduledStart,
@@ -301,17 +343,41 @@ fn new_entry(view: &EventView, game: &Match, body: Body) -> ApiResult<(Field, Ne
                 ..NewEntry::default()
             },
         ),
-        Body::Result { winner, void } => {
+        Body::Result {
+            winner,
+            void,
+            score,
+            mvp_player_id,
+        } => {
             match (winner, void) {
                 (Some(team), false) if game.teams().contains(&Some(team)) => {}
                 (Some(_), false) => return Err(ApiError::unprocessable("team_not_in_match")),
                 (None, true) => {}
                 _ => return Err(ApiError::unprocessable("override_invalid")),
             }
+            // A map score must be a final score of the format won by the
+            // winner; a Void result has none.
+            if let Some(score) = score {
+                let valid =
+                    winner.is_some_and(|team| exact_score::validate(game, team, score).is_ok());
+                if !valid {
+                    return Err(ApiError::unprocessable("override_invalid"));
+                }
+            }
+            // A Match MVP must be one of the Match's announced lineup players;
+            // a Void result has none (#84).
+            if let Some(player) = mvp_player_id {
+                let valid = winner.is_some() && mvp_pick::validate(lineup_ids, player).is_ok();
+                if !valid {
+                    return Err(ApiError::unprocessable("override_invalid"));
+                }
+            }
             (
                 Field::Result,
                 NewEntry {
                     winner,
+                    score,
+                    mvp_player_id,
                     ..NewEntry::default()
                 },
             )
@@ -371,13 +437,16 @@ async fn after_change(
 ) -> ApiResult<EntryView> {
     let matches = league_matches::evaluate(&state.db, league, now).await?;
     poller::archive_if_final_decided(state, league, &matches, now).await?;
-    let (view, _) = league_matches::admin_view(&mut *state.db.acquire().await?, league).await?;
-    let history = overrides::history(&state.db, league.id).await?;
+    let mut conn = state.db.acquire().await?;
+    let (view, _) = league_matches::admin_view(&mut conn, league).await?;
+    let history = overrides::history(&mut *conn, league.id).await?;
     let entry = history
         .iter()
         .find(|e| e.id == entry_id)
         .ok_or_else(|| ApiError::internal("override entry not stored"))?;
-    Ok(entry_view(&view, entry))
+    let mvp_ids: Vec<i64> = entry.mvp_player_id.into_iter().collect();
+    let nicknames = match_details::nicknames(&mut conn, &mvp_ids).await?;
+    Ok(entry_view(&view, entry, &nicknames))
 }
 
 #[derive(Deserialize)]
@@ -496,15 +565,15 @@ async fn warnings(
         .into_iter()
         .map(|c| -> ApiResult<Conflict> {
             Ok(Conflict {
-            match_id: c.match_id,
-            game: view
-                .match_by_id(c.match_id)
-                .map(|m| match_ref(&view, &m.data)),
-            kept_source: source_kind(&c.kept_source)?,
-            kept_winner: c.kept_winner.map(|t| team_view(&view, t)),
-            other_source: source_kind(&c.other_source)?,
-            other_winner: c.other_winner.map(|t| team_view(&view, t)),
-            detected_at: c.detected_at,
+                match_id: c.match_id,
+                game: view
+                    .match_by_id(c.match_id)
+                    .map(|m| match_ref(&view, &m.data)),
+                kept_source: source_kind(&c.kept_source)?,
+                kept_winner: c.kept_winner.map(|t| team_view(&view, t)),
+                other_source: source_kind(&c.other_source)?,
+                other_winner: c.other_winner.map(|t| team_view(&view, t)),
+                detected_at: c.detected_at,
             })
         })
         .collect::<ApiResult<_>>()?;

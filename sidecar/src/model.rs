@@ -59,8 +59,24 @@ impl Tier {
         }
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MatchLineups {
+    pub team_a: Vec<i64>,
+    pub team_b: Vec<i64>,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Prediction {
     pub team_id: i64,
+    #[serde(default)]
+    pub score: Option<Score>,
+    #[serde(default)]
+    pub mvp_player_id: Option<i64>,
     pub rationale: Value,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Score {
+    pub team_a: u8,
+    pub team_b: u8,
 }

@@ -418,8 +418,16 @@ async fn lock_and_reveal_are_per_league() {
 #[tokio::test]
 async fn before_reveal_no_response_carries_another_members_prediction() {
     let s = setup().await;
-    // Bob picks a team nobody else picks; alice and carol stay out of it.
-    let res = s.predict(&s.bob, VITALITY_G2, VITALITY).await;
+    // Bob picks a team nobody else picks, with an Exact Score; alice and
+    // carol stay out of it.
+    let res = s
+        .bob
+        .put(
+            &format!("/api/leagues/{}/matches/{VITALITY_G2}/prediction", s.league),
+            &json!({ "team_id": VITALITY, "score": { "team_a": 2, "team_b": 1 } }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
     let bob = user_id(&s.bob).await;
     assert_eq!(res.json()["user_id"], bob);
     s.predict(&s.alice, NAVI_FAZE, NAVI).await;
@@ -438,8 +446,9 @@ async fn before_reveal_no_response_carries_another_members_prediction() {
         assert_eq!(card["predictions"]["count"], 1);
         assert_eq!(card["predictions"]["revealed"], Value::Null);
         // Bob's Prediction is nowhere in the response: not his id, not his
-        // Nickname.
+        // Nickname, not his Exact Score.
         assert!(!body.contains("\"bob\""), "{body}");
+        assert!(!body.contains("\"score\":{"), "{body}");
         assert!(!body.contains(&format!("\"user_id\":{bob}")), "{body}");
     }
     // Other Members' Prediction responses do not carry it either.

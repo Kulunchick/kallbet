@@ -6,17 +6,25 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use sqlx::sqlite::SqliteArguments;
 use sqlx::{Executor, FromRow, Sqlite, SqliteConnection};
 
 use crate::domain::lock_reveal::{Stamps, Transition};
 use crate::domain::rationale::Rationale;
-use crate::domain::{LeagueId, MatchId, TeamId, UserId};
+use crate::domain::scoring::Pick;
+use crate::domain::{LeagueId, MatchId, MatchScore, TeamId, UserId};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Prediction {
     pub match_id: MatchId,
     pub user_id: UserId,
     pub team_id: TeamId,
+    /// #79: the Exact Score, in the Match's team order as stored (read it
+    /// through `domain::exact_score::oriented`); `null` without one.
+    pub score: Option<MatchScore>,
+    /// #82: the MVP Pick, an HLTV player id; `null` without one. It may name a
+    /// player who has since left the announced lineup.
+    pub mvp_player_id: Option<i64>,
     pub updated_at: DateTime<Utc>,
     /// #23: never serialized with the Prediction itself. It leaves the server
     /// only through `api::matches::predictions_view`, once revealed.
@@ -30,6 +38,9 @@ struct Row {
     match_id: MatchId,
     user_id: UserId,
     team_id: TeamId,
+    score_a: Option<u8>,
+    score_b: Option<u8>,
+    mvp_player_id: Option<i64>,
     updated_at: DateTime<Utc>,
     rationale_json: Option<String>,
 }
@@ -40,6 +51,11 @@ impl From<Row> for Prediction {
             match_id: row.match_id,
             user_id: row.user_id,
             team_id: row.team_id,
+            score: match (row.score_a, row.score_b) {
+                (Some(team_a), Some(team_b)) => Some(MatchScore { team_a, team_b }),
+                _ => None,
+            },
+            mvp_player_id: row.mvp_player_id,
             updated_at: row.updated_at,
             // Only the upserts write it, from a validated Rationale; text
             // that does not read back is treated as none.
@@ -50,8 +66,76 @@ impl From<Row> for Prediction {
     }
 }
 
-fn rationale_json(rationale: Option<&Rationale>) -> Option<String> {
-    rationale.map(|r| serde_json::to_string(r).expect("a Rationale serializes"))
+impl Prediction {
+    /// The Prediction as scoring sees it.
+    pub fn pick(&self) -> Pick {
+        Pick {
+            team: self.team_id,
+            score: self.score,
+            mvp_player_id: self.mvp_player_id,
+        }
+    }
+}
+
+/// What one Prediction write sets: the winner pick and every optional part.
+/// The Prediction is replaced as a whole, so a part left `None` is cleared.
+///
+/// Adding a part: a field here, its columns in [`COLUMNS`],
+/// [`INSERT`] and [`ON_CONFLICT`], and its binds in [`bind_write`].
+#[derive(Debug, Clone, Copy)]
+pub struct PredictionWrite<'a> {
+    pub team: TeamId,
+    /// Validated by `domain::exact_score::validate`.
+    pub score: Option<MatchScore>,
+    /// #82: validated by `domain::mvp_pick::validate`.
+    pub mvp_player_id: Option<i64>,
+    /// Validated by `Rationale::parse`.
+    pub rationale: Option<&'a Rationale>,
+}
+
+/// The columns of a Prediction as every query here reads it back.
+const COLUMNS: &str =
+    "match_id, user_id, team_id, score_a, score_b, mvp_player_id, updated_at, rationale_json";
+
+/// The insert of both upserts, bound by [`bind_write`] as `?1`..`?9`; each
+/// appends its own Lock condition.
+const INSERT: &str = "INSERT INTO predictions \
+    (league_id, match_id, user_id, team_id, updated_at, rationale_json, score_a, score_b, \
+     mvp_player_id) \
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE NOT EXISTS ( \
+      SELECT 1 FROM match_locks WHERE league_id = ?1 AND match_id = ?2 AND ";
+
+/// Every part is replaced: one written as `None` is cleared.
+const ON_CONFLICT: &str = "ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
+    team_id = excluded.team_id, updated_at = excluded.updated_at, \
+    rationale_json = excluded.rationale_json, \
+    score_a = excluded.score_a, score_b = excluded.score_b, \
+    mvp_player_id = excluded.mvp_player_id";
+
+type RowQuery<'q> = sqlx::query::QueryAs<'q, Sqlite, Row, SqliteArguments>;
+
+fn bind_write<'q>(
+    query: RowQuery<'q>,
+    league: LeagueId,
+    game: MatchId,
+    user: UserId,
+    write: &PredictionWrite<'_>,
+    now: DateTime<Utc>,
+) -> RowQuery<'q> {
+    query
+        .bind(league)
+        .bind(game)
+        .bind(user)
+        .bind(write.team)
+        .bind(now)
+        .bind(
+            write
+                .rationale
+                .map(|r| serde_json::to_string(r).expect("a Rationale serializes")),
+        )
+        .bind(write.score.map(|s| s.team_a))
+        .bind(write.score.map(|s| s.team_b))
+        .bind(write.mvp_player_id)
 }
 
 /// Every Prediction in the League. Only the server sees all of them: what a
@@ -60,19 +144,20 @@ pub async fn for_league<'e>(
     db: impl Executor<'e, Database = Sqlite>,
     league: LeagueId,
 ) -> Result<Vec<Prediction>, sqlx::Error> {
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT match_id, user_id, team_id, updated_at, rationale_json FROM predictions \
-         WHERE league_id = ? ORDER BY match_id, updated_at, user_id",
-    )
-    .bind(league)
-    .fetch_all(db)
-    .await?;
+    let sql = format!(
+        "SELECT {COLUMNS} FROM predictions \
+         WHERE league_id = ? ORDER BY match_id, updated_at, user_id"
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(league)
+        .fetch_all(db)
+        .await?;
     Ok(rows.into_iter().map(Prediction::from).collect())
 }
 
-/// Creates or changes `user`'s Prediction with its Rationale (replaced as a
-/// whole: `None` leaves it without one), unless the Match has a stored
-/// Lock in the League: then nothing is written and `None` is returned.
+/// Creates or changes `user`'s Prediction with all its parts (replaced as a
+/// whole, see [`PredictionWrite`]), unless the Match has a stored Lock in the
+/// League: then nothing is written and `None` is returned.
 ///
 /// The check is part of the write (one statement), so a Lock or Reveal stored
 /// by anyone after the caller evaluated the League still wins (ADR-0003). The
@@ -83,37 +168,31 @@ pub async fn upsert<'e>(
     league: LeagueId,
     game: MatchId,
     user: UserId,
-    team: TeamId,
-    rationale: Option<&Rationale>,
+    write: &PredictionWrite<'_>,
     now: DateTime<Utc>,
 ) -> Result<Option<Prediction>, sqlx::Error> {
-    let row: Option<Row> = sqlx::query_as(
-        "INSERT INTO predictions \
-           (league_id, match_id, user_id, team_id, updated_at, rationale_json) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS ( \
-           SELECT 1 FROM match_locks \
-           WHERE league_id = ?1 AND match_id = ?2 AND locked_at IS NOT NULL) \
+    let sql = format!(
+        "{INSERT} locked_at IS NOT NULL) \
          AND NOT EXISTS (SELECT 1 FROM prediction_edit_windows \
            WHERE league_id = ?1 AND match_id = ?2 AND (user_id != ?3 OR ends_at <= ?5)) \
-         ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
-           team_id = excluded.team_id, updated_at = excluded.updated_at, \
-           rationale_json = excluded.rationale_json \
-         RETURNING match_id, user_id, team_id, updated_at, rationale_json",
+         {ON_CONFLICT} RETURNING {COLUMNS}"
+    );
+    let row = bind_write(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)),
+        league,
+        game,
+        user,
+        write,
+        now,
     )
-    .bind(league)
-    .bind(game)
-    .bind(user)
-    .bind(team)
-    .bind(now)
-    .bind(rationale_json(rationale))
     .fetch_optional(db)
     .await?;
     Ok(row.map(Prediction::from))
 }
 
-/// Creates or changes a Bot User's Prediction with its Rationale (replaced as
-/// a whole, like [`upsert`]), unless the Match has a stored
-/// Hard Lock in the League: then nothing is written and `None` is returned.
+/// Creates or changes a Bot User's Prediction with all its parts (replaced as
+/// a whole, like [`upsert`]), unless the Match has a stored Hard Lock in the
+/// League: then nothing is written and `None` is returned.
 ///
 /// The Bot User's counterpart of [`upsert`] (ADR-0003's amendment): the
 /// humans' Lock (an early Reveal) and their final edit window do not hold it
@@ -124,27 +203,18 @@ pub async fn upsert_for_bot<'e>(
     league: LeagueId,
     game: MatchId,
     user: UserId,
-    team: TeamId,
-    rationale: Option<&Rationale>,
+    write: &PredictionWrite<'_>,
     now: DateTime<Utc>,
 ) -> Result<Option<Prediction>, sqlx::Error> {
-    let row: Option<Row> = sqlx::query_as(
-        "INSERT INTO predictions \
-           (league_id, match_id, user_id, team_id, updated_at, rationale_json) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS ( \
-           SELECT 1 FROM match_locks \
-           WHERE league_id = ?1 AND match_id = ?2 AND hard_locked_at IS NOT NULL) \
-         ON CONFLICT (league_id, match_id, user_id) DO UPDATE SET \
-           team_id = excluded.team_id, updated_at = excluded.updated_at, \
-           rationale_json = excluded.rationale_json \
-         RETURNING match_id, user_id, team_id, updated_at, rationale_json",
+    let sql = format!("{INSERT} hard_locked_at IS NOT NULL) {ON_CONFLICT} RETURNING {COLUMNS}");
+    let row = bind_write(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)),
+        league,
+        game,
+        user,
+        write,
+        now,
     )
-    .bind(league)
-    .bind(game)
-    .bind(user)
-    .bind(team)
-    .bind(now)
-    .bind(rationale_json(rationale))
     .fetch_optional(db)
     .await?;
     Ok(row.map(Prediction::from))

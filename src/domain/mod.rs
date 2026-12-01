@@ -4,11 +4,13 @@
 //! Vocabulary follows `GLOSSARY.md`.
 
 pub mod effective_match;
+pub mod exact_score;
 pub mod ids;
 pub mod language;
 pub mod league;
 pub mod lock_reveal;
 pub mod model;
+pub mod mvp_pick;
 pub mod pickem;
 pub mod rationale;
 pub mod scoring;

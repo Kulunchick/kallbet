@@ -149,6 +149,35 @@ impl FormBook {
         Ok(Self::new(records, cutoff))
     }
 
+    /// Whether `player_id` appears in at least one visible record with a
+    /// finite series rating.
+    pub fn has_form(&self, player_id: i64) -> bool {
+        self.appearances.get(&player_id).is_some_and(|seen| {
+            seen.iter().any(|&(i, side)| {
+                self.records[i].teams[side]
+                    .players
+                    .iter()
+                    .any(|p| p.player_id == player_id && p.rating.is_some_and(f64::is_finite))
+            })
+        })
+    }
+
+    /// The best-form player among `player_ids`, or `None` when none of them
+    /// has visible form.
+    pub fn best_of(&self, player_ids: &[i64]) -> Option<PlayerForm> {
+        player_ids
+            .iter()
+            .copied()
+            .filter(|&id| self.has_form(id))
+            .map(|id| self.form(id))
+            .max_by(|a, b| {
+                a.rating
+                    .total_cmp(&b.rating)
+                    .then(a.adr.total_cmp(&b.adr))
+                    .then(b.player_id.cmp(&a.player_id))
+            })
+    }
+
     /// The team's five in its newest visible record, ranked by form; `None`
     /// when the team has no record, or that record does not list five.
     pub fn lineup(&self, key: &str) -> Option<(&RecordStats, Vec<PlayerForm>)> {

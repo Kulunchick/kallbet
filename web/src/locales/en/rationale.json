@@ -2,5 +2,7 @@
   "aiMark": "AI",
   "toWin": "{{team}} to win",
   "preliminaryChip": "Preliminary · {{note}}",
-  "barLabel": "{{team}} {{percent}}%, {{opponent}} {{opponentPercent}}%"
+  "barLabel": "{{team}} {{percent}}%, {{opponent}} {{opponentPercent}}%",
+  "scoreChance": "Exact Score chance: {{percent}}%",
+  "mvpForm": "MVP form: {{rating}}"
 }

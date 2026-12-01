@@ -11,6 +11,7 @@ import { getMatches, predict, type MatchCard as Card, type MatchesView, type Tea
 import { currentStage, nextLockAt, nextUnpicked, orderMatchGroups, stripModel, undoTarget } from "./layout";
 import { LoadFailed, MatchesSkeleton, NoMatches, RefreshFailed } from "./MatchesStates";
 import { NextUpStrip } from "./NextUpStrip";
+import type { Score } from "./parts";
 import { PickToast, type PickToastData } from "./PickToast";
 import { StageSection } from "./StageSection";
 import { useNow } from "./time";
@@ -87,8 +88,11 @@ export function MatchesPage() {
     setSaving((pending) => new Set(pending).add(match));
     setError(null);
     try {
-      await predict(league, match, team.id, true);
-      setView((v) => v && withPrediction(v, match, team.id));
+      // A new winner pick clears the Exact Score (it was in the other team's
+      // favour); the MVP Pick is any lineup player, so it stays.
+      const mvp = card?.my_mvp_player_id ?? null;
+      await predict(league, match, team.id, true, { score: null, mvp_player_id: mvp });
+      setView((v) => v && withPrediction(v, match, team.id, { score: null }));
       setToast({
         id: Date.now(),
         text: tPicks(undo ? "toast.restored" : "toast.saved", { team: team.name }),
@@ -107,6 +111,52 @@ export function MatchesPage() {
         next.delete(match);
         return next;
       });
+    }
+  }
+
+  /** Sets or clears my Exact Score, keeping my winner pick. */
+  async function onScore(match: number, score: Score | null) {
+    const card = latest.current.cards.find((c) => c.id === match);
+    if (!card || card.my_prediction === null || latest.current.saving.has(match)) return;
+    const team = card.my_prediction;
+    latest.current.saving = new Set(latest.current.saving).add(match);
+    setSaving((pending) => new Set(pending).add(match));
+    setError(null);
+    try {
+      await predict(league, match, team, true, { score, mvp_player_id: card.my_mvp_player_id });
+      setView((v) => v && withPrediction(v, match, team, { score }));
+    } catch (e) {
+      setError({ match, error: e });
+    } finally {
+      setSaving((pending) => {
+        const next = new Set(pending);
+        next.delete(match);
+        return next;
+      });
+      reload();
+    }
+  }
+
+  /** Sets or clears my MVP Pick, keeping my winner pick and Exact Score. */
+  async function onMvp(match: number, player: number | null) {
+    const card = latest.current.cards.find((c) => c.id === match);
+    if (!card || card.my_prediction === null || latest.current.saving.has(match)) return;
+    const team = card.my_prediction;
+    latest.current.saving = new Set(latest.current.saving).add(match);
+    setSaving((pending) => new Set(pending).add(match));
+    setError(null);
+    try {
+      await predict(league, match, team, true, { score: card.my_score, mvp_player_id: player });
+      setView((v) => v && withPrediction(v, match, team, { mvp: player }));
+    } catch (e) {
+      setError({ match, error: e });
+    } finally {
+      setSaving((pending) => {
+        const next = new Set(pending);
+        next.delete(match);
+        return next;
+      });
+      reload();
     }
   }
 
@@ -146,6 +196,8 @@ export function MatchesPage() {
         now={now}
         saving={saving.has(card.id)}
         onPredict={(team) => void onPredict(card.id, team)}
+        onScore={(score) => void onScore(card.id, score)}
+        onMvp={(player) => void onMvp(card.id, player)}
         showMeta={isAdmin}
       />
       {error?.match === card.id && (
@@ -180,14 +232,28 @@ export function MatchesPage() {
   );
 }
 
-function withPrediction(view: MatchesView, match: number, team: number): MatchesView {
+/** What a write changed on my Prediction; a part not named stays as it was. */
+type PredictionChange = { score?: Score | null; mvp?: number | null };
+
+function withPrediction(view: MatchesView, match: number, team: number, change: PredictionChange): MatchesView {
+  const apply = (m: Card): Card => {
+    const next = { ...m, my_prediction: team };
+    if (change.score !== undefined) next.my_score = change.score;
+    if (change.mvp !== undefined) {
+      const players = [...(m.lineups?.team_a ?? []), ...(m.lineups?.team_b ?? [])];
+      next.my_mvp_player_id = change.mvp;
+      next.my_mvp_nickname = players.find((p) => p.id === change.mvp)?.nickname ?? null;
+      next.my_mvp_left_lineup = false;
+    }
+    return next;
+  };
   return {
     ...view,
     stages: view.stages.map((stage) => ({
       ...stage,
       groups: stage.groups.map((group) => ({
         ...group,
-        matches: group.matches.map((m) => (m.id === match ? { ...m, my_prediction: team } : m)),
+        matches: group.matches.map((m) => (m.id === match ? apply(m) : m)),
       })),
     })),
   };

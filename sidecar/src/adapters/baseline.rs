@@ -69,6 +69,8 @@ impl DecisionPolicy for VrsOnly {
             (&d.game.team_b, 1. - s.series)
         };
         Ok(Some(Prediction {
+            score: None,
+            mvp_player_id: None,
             team_id: winner.id,
             rationale: json!({
                 "p_win": p,

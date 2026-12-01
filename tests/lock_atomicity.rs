@@ -27,6 +27,16 @@ const NAVI_FAZE: i64 = 101;
 const NAVI: i64 = 1;
 const FAZE: i64 = 2;
 
+/// A Prediction write of `team` alone (no optional part, no Rationale).
+fn write(team: TeamId) -> predictions::PredictionWrite<'static> {
+    predictions::PredictionWrite {
+        team,
+        score: None,
+        mvp_player_id: None,
+        rationale: None,
+    }
+}
+
 struct Setup {
     app: TestApp,
     alice: TestClient,
@@ -136,8 +146,7 @@ async fn a_prediction_write_after_another_members_reveal_does_not_land() {
         LeagueId(s.league),
         MatchId(NAVI_FAZE),
         alice,
-        TeamId(FAZE),
-        None,
+        &write(TeamId(FAZE)),
         checked_at,
     )
     .await;
@@ -163,8 +172,7 @@ async fn a_prediction_write_after_the_poller_stamped_lock_does_not_land() {
         LeagueId(s.league),
         MatchId(NAVI_FAZE),
         alice,
-        TeamId(NAVI),
-        None,
+        &write(TeamId(NAVI)),
         checked_at,
     )
     .await;
@@ -312,7 +320,9 @@ async fn a_bot_users_write_after_the_poller_stamped_hard_lock_does_not_land() {
     let oracle = s.app.bot("oracle", "Oracle").await;
     let res = s.alice.get(&format!("/api/leagues/{}", s.league)).await;
     let token = res.json()["invite_token"].as_str().unwrap().to_string();
-    oracle.post_empty(&format!("/api/invites/{token}/join")).await;
+    oracle
+        .post_empty(&format!("/api/invites/{token}/join"))
+        .await;
     let oracle_id = s.user_id(&oracle).await;
     s.predict(&oracle, NAVI).await;
     // The humans Reveal early; the Bot User is still free to change its pick.
@@ -325,12 +335,14 @@ async fn a_bot_users_write_after_the_poller_stamped_hard_lock_does_not_land() {
         LeagueId(s.league),
         MatchId(NAVI_FAZE),
         oracle_id,
-        TeamId(FAZE),
-        None,
+        &write(TeamId(FAZE)),
         s.app.clock.now(),
     )
     .await;
-    assert!(written.unwrap().is_some(), "an early Reveal is not a Hard Lock");
+    assert!(
+        written.unwrap().is_some(),
+        "an early Reveal is not a Hard Lock"
+    );
     // A human's write at that moment is refused, as ever.
     let alice = s.user_id(&s.alice).await;
     let refused = predictions::upsert(
@@ -338,8 +350,7 @@ async fn a_bot_users_write_after_the_poller_stamped_hard_lock_does_not_land() {
         LeagueId(s.league),
         MatchId(NAVI_FAZE),
         alice,
-        TeamId(FAZE),
-        None,
+        &write(TeamId(FAZE)),
         s.app.clock.now(),
     )
     .await;
@@ -357,8 +368,7 @@ async fn a_bot_users_write_after_the_poller_stamped_hard_lock_does_not_land() {
         LeagueId(s.league),
         MatchId(NAVI_FAZE),
         oracle_id,
-        TeamId(NAVI),
-        None,
+        &write(TeamId(NAVI)),
         checked_at,
     )
     .await;
