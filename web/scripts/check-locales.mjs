@@ -15,6 +15,9 @@ export const LANGUAGES = ["en", "ru", "uk"];
 
 const PLURAL_SUFFIX = /_(zero|one|two|few|many|other)$/;
 
+/** Text written through a non-UTF-8 code page turns Cyrillic into "???". */
+const MOJIBAKE = /\?{3,}/;
+
 /** Flattens nested JSON to `a.b.c` keys → values. */
 function flatten(value, prefix, out) {
   for (const [key, child] of Object.entries(value)) {
@@ -54,6 +57,8 @@ export function checkLocales(localesDir) {
       for (const [key, value] of entries) {
         if (typeof value !== "string" || value.trim() === "") {
           problems.push(`${lang}/${file}: empty value for ${key}`);
+        } else if (MOJIBAKE.test(value)) {
+          problems.push(`${lang}/${file}: lost characters (???) in ${key}`);
         }
         keys.add(key.replace(PLURAL_SUFFIX, ""));
       }
