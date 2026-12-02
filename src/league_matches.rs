@@ -14,10 +14,10 @@ use sqlx::{SqliteConnection, SqlitePool};
 use crate::domain::effective_match::{self, EventView, LeagueOverrides, SourcedMatch};
 use crate::domain::lock_reveal::{self, MemberSpan, Outcome};
 use crate::domain::mvp_pick::PlayerStats;
-use crate::domain::scoring::{self, Judgement, Pick, ScoredMatch};
+use crate::domain::scoring::{self, Judgement, Pick, PointValues, ScoredMatch};
 use crate::domain::{MatchId, StageKind, StageOrdinal, UserId};
 use crate::store::events;
-use crate::store::leagues::{self, League, MemberProfile};
+use crate::store::leagues::{self, BonusPoints, League, MemberProfile};
 use crate::store::match_details;
 use crate::store::overrides as store_overrides;
 use crate::store::pickems;
@@ -31,6 +31,8 @@ pub struct LeagueMatches {
     pub outcomes: HashMap<MatchId, Outcome>,
     pub edit_windows: HashMap<MatchId, (UserId, DateTime<Utc>)>,
     pub stage_points: HashMap<StageOrdinal, u32>,
+    /// The League's Exact Score Points and MVP Pick Points (ADR-0007).
+    pub bonus_points: BonusPoints,
     player_stats: HashMap<MatchId, Vec<PlayerStats>>,
     /// Every Prediction in the League. Never send other Members' ones to a
     /// client before Reveal.
@@ -50,6 +52,17 @@ pub struct LeagueMatches {
 impl LeagueMatches {
     pub fn points_for(&self, stage: StageOrdinal) -> u32 {
         self.stage_points.get(&stage).copied().unwrap_or(1)
+    }
+
+    /// What each correct part of a Prediction is worth on a Match of `stage`:
+    /// the Stage's Points for the winner pick, the League's Exact Score Points
+    /// and MVP Pick Points for the optional parts (not multiplied).
+    pub fn point_values(&self, stage: StageOrdinal) -> PointValues {
+        PointValues {
+            winner: self.points_for(stage),
+            exact_score: self.bonus_points.exact_score_points,
+            mvp: self.bonus_points.mvp_points,
+        }
     }
 
     pub fn outcome(&self, id: MatchId) -> Option<&Outcome> {
@@ -77,7 +90,7 @@ impl LeagueMatches {
             finished_at: game.finished_at,
             stats: self.player_stats(game.data.id),
             mvp_override: game.mvp_override,
-            points: self.points_for(game.data.stage),
+            points: self.point_values(game.data.stage),
             playoffs: self
                 .view
                 .stage(game.data.stage)
@@ -226,6 +239,7 @@ pub async fn evaluate_in(
         outcomes,
         edit_windows,
         stage_points: points.into_iter().collect(),
+        bonus_points: leagues::bonus_points(&mut *db, league.id).await?,
         player_stats: match_details::stats_for_event(db, league.event_id).await?,
         predictions,
         members,

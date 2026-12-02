@@ -87,7 +87,8 @@
     "use_leave": "To remove yourself, use Leave League.",
     "confirmation_mismatch": "The name you typed does not match the League name.",
     "forbidden": "You are not allowed to do that.",
-    "not_found": "This League or Member no longer exists."
+    "not_found": "This League or Member no longer exists.",
+    "bonus_points_invalid": "Give each of Exact Score Points and MVP Pick Points a whole number from 0 to 10."
   },
   "matchesPending": "Waiting for the tournament schedule to sync.",
   "stagePoints": {
@@ -99,6 +100,14 @@
     "rowHint": "Recalculates the Leaderboard",
     "confirmTitle": "Recalculate points?",
     "confirmAction": "Recalculate"
+  },
+  "bonusPoints": {
+    "rowTitle": "Exact Score and MVP Pick Points",
+    "rowHint": "Recalculates the Leaderboard",
+    "title": "Points for a correct Exact Score and a correct MVP Pick. Points per Stage do not multiply them; 0 turns them off.",
+    "exactScore": "Exact Score Points",
+    "mvp": "MVP Pick Points",
+    "save": "Save points"
   },
   "openMatches": "Matches",
   "retry": "Try again",

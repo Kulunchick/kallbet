@@ -30,6 +30,10 @@ export type LeagueDetail = LeagueSummary & {
   stages: { ordinal: number; name: string }[];
   matches_pending: boolean;
   stage_points: StagePoints[];
+  /** What a correct Exact Score earns; not multiplied by the Stage's Points. */
+  exact_score_points: number;
+  /** What a correct MVP Pick earns; not multiplied by the Stage's Points. */
+  mvp_points: number;
   /** Only League Admins receive it. */
   invite_token?: string;
 };
@@ -52,6 +56,11 @@ export type StagePoints = { stage: number; points: number };
 
 export const saveStagePoints = (id: number, settings: StagePoints[]) =>
   api<void>(`/leagues/${id}/stage-points`, { method: "PUT", body: settings });
+/** The League's Exact Score Points and MVP Pick Points, each 0 to 10. */
+export type BonusPoints = { exact_score_points: number; mvp_points: number };
+
+export const saveBonusPoints = (id: number, points: BonusPoints) =>
+  api<void>(`/leagues/${id}/bonus-points`, { method: "PUT", body: points });
 export const reissueInvite = (id: number) =>
   api<{ invite_token: string }>(`/leagues/${id}/invite/reissue`, { method: "POST" });
 export const leaveLeague = (id: number) => api<void>(`/leagues/${id}/leave`, { method: "POST" });
