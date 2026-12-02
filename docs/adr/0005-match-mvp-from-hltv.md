@@ -4,7 +4,7 @@ HLTV is the single Data Source for the Match MVP. Its Match page supplies each p
 
 ## Consequences
 
-- The guarded HLTV client fetches Match details every 10 minutes from the time the Match is first seen Finished, until the series totals arrive or 24 hours elapse.
+- The guarded HLTV client first requests series totals 30 minutes after a Match is seen Finished, at most hourly thereafter, until totals arrive or 24 hours elapse. The actual start, or Scheduled Start when unavailable, must be within the past 36 hours.
 - An MVP Pick is pending while the totals are missing during that window. It is Void if the window expires without totals, the Match is Void, or the picked player played no map.
 - The Stop Rule can delay the Match MVP. Winner and Exact Score verdicts still use the usual Match result from the fallback chain.
 - A pending MVP Pick on a finished HLTV Match keeps its League eligible for collection after the final. The League archives once those picks settle.

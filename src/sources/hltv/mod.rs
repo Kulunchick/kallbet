@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
 use crate::domain::{Event, EventId, EventSnapshot, MatchId};
@@ -42,7 +43,7 @@ pub struct HltvSource {
     pages: Arc<dyn PageLoader>,
     clock: Arc<dyn Clock>,
     logos: Option<LogoCache>,
-    details: Option<Arc<hltv_client::GuardedClient>>,
+    details: Option<(Arc<hltv_client::GuardedClient>, SqlitePool)>,
     /// Pages of Stage events HLTV marks as finished: they no longer change.
     finished_stages: Mutex<HashMap<EventId, EventPage>>,
 }
@@ -65,8 +66,12 @@ impl HltvSource {
     }
 
     /// Adds the guarded client for fetching HLTV Match pages.
-    pub fn with_match_details(mut self, client: Arc<hltv_client::GuardedClient>) -> Self {
-        self.details = Some(client);
+    pub fn with_match_details(
+        mut self,
+        client: Arc<hltv_client::GuardedClient>,
+        db: SqlitePool,
+    ) -> Self {
+        self.details = Some((client, db));
         self
     }
 
@@ -97,8 +102,8 @@ impl HltvSource {
 #[async_trait]
 impl MatchSource for HltvSource {
     async fn fetch_match_details(&self, id: MatchId) -> Result<MatchDetails, SourceError> {
-        let client = self.details.as_deref().ok_or(SourceError::NotConfigured)?;
-        details::fetch(client, id, self.clock.as_ref()).await
+        let (client, db) = self.details.as_ref().ok_or(SourceError::NotConfigured)?;
+        details::fetch(client, db, id, self.clock.as_ref()).await
     }
 
     async fn list_events(&self) -> Result<Vec<Event>, SourceError> {

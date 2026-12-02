@@ -244,7 +244,7 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
     assert_eq!(draft["rationale"]["preliminary"], true);
 
     // Lineup changes in Draft window: xertioN (12) leaves and stand-in (16) joins.
-    // Advance >30 min so match_details poller fetches the new lineup.
+    // The server refreshes lineups during the last hour before Hard Lock.
     h.app.source.put_lineups(
         MatchId(42),
         vec![
@@ -270,7 +270,7 @@ async fn bot_picks_best_form_mvp_of_winners_lineup_refreshes_at_prelock_and_repi
             ),
         ],
     );
-    let repick_at = now + Duration::minutes(40);
+    let repick_at = start - Duration::minutes(60);
     h.app.clock.set(repick_at);
     poller::tick(&h.app.state).await;
 
