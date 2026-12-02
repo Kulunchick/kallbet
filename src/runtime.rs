@@ -41,7 +41,7 @@ pub fn match_source(
             let mut hltv = HltvSource::new(Arc::new(ChromePages::new(url.clone())), clock.clone())
                 .with_logos(LogoCache::new(config.logo_dir.clone()));
             match production_guard(db.clone(), clock.clone()) {
-                Ok(client) => hltv = hltv.with_match_details(Arc::new(client)),
+                Ok(client) => hltv = hltv.with_match_details(Arc::new(client), db.clone()),
                 Err(error) => tracing::warn!("HLTV Match details unavailable: {error}"),
             }
             chain = chain.with_primary(Arc::new(hltv));

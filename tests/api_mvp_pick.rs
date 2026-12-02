@@ -53,8 +53,8 @@ fn lineup(team: i64, first: i64) -> Lineup {
 }
 
 /// A League of alice (creator), bob and the Bot User Oracle. NAVI vs FaZe
-/// (Bo3) four hours from now and Vitality vs G2 (Bo1) five; polled once, so
-/// the lineups are not announced yet.
+/// (Bo3) four hours from now and Vitality vs G2 (Bo1) five. No lineups
+/// have been announced yet.
 async fn setup() -> Setup {
     setup_with_final(false).await
 }
@@ -78,18 +78,17 @@ async fn setup_with_final(final_match: bool) -> Setup {
             start,
         )
     };
-    app.source.put_event(
-        builder
-            .format(MatchFormat::Bo1)
-            .swiss_match(
-                VITALITY_G2,
-                (1, 0, 0),
-                "Vitality",
-                "G2",
-                start + Duration::hours(1),
-            )
-            .build(now),
-    );
+    let snapshot = builder
+        .format(MatchFormat::Bo1)
+        .swiss_match(
+            VITALITY_G2,
+            (1, 0, 0),
+            "Vitality",
+            "G2",
+            start + Duration::hours(1),
+        )
+        .build(now);
+    app.source.put_event(snapshot.clone());
     let alice = app.user("alice").await;
     let bob = app.user("bob").await;
     let oracle = app.bot("oracle", "Oracle").await;
@@ -108,7 +107,11 @@ async fn setup_with_final(final_match: bool) -> Setup {
             .await;
         assert_eq!(res.status, StatusCode::OK, "{}", res.text());
     }
-    poller::tick(&app.state).await;
+    {
+        let mut db = app.state.db.acquire().await.unwrap();
+        kallbet::store::events::save_snapshot(&mut db, &snapshot, now)
+            .await.unwrap();
+    }
     Setup {
         app,
         alice,
@@ -120,17 +123,13 @@ async fn setup_with_final(final_match: bool) -> Setup {
 }
 
 impl Setup {
-    /// HLTV announces `lineups` for `game`; the poller reads them on its next
-    /// 30-minute pass.
-    async fn announce(&self, game: i64, lineups: Vec<Lineup>) {
-        self.app.source.put_lineups(MatchId(game), lineups);
+    async fn announce_navi_faze(&self) {
+        self.app.source.put_lineups(
+            MatchId(NAVI_FAZE),
+            vec![lineup(NAVI, 10), lineup(FAZE, 20)],
+        );
         self.app.clock.advance(Duration::minutes(30));
         poller::tick(&self.app.state).await;
-    }
-
-    async fn announce_navi_faze(&self) {
-        self.announce(NAVI_FAZE, vec![lineup(NAVI, 10), lineup(FAZE, 20)])
-            .await;
     }
 
     async fn try_predict(&self, client: &TestClient, game: i64, body: Value) -> TestResponse {
@@ -346,6 +345,10 @@ async fn picks_before_lineups_or_outside_them_are_refused() {
         );
         assert_eq!(res.error_code(), "lineups_not_available");
     }
+    s.app.source.put_lineups(
+        MatchId(VITALITY_G2),
+        vec![lineup(VITALITY, 30), lineup(G2, 40)],
+    );
     s.announce_navi_faze().await;
 
     s.predict(&s.alice, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
@@ -380,8 +383,6 @@ async fn picks_before_lineups_or_outside_them_are_refused() {
     );
 
     // Another Match's players are not this Match's.
-    s.announce(VITALITY_G2, vec![lineup(VITALITY, 30), lineup(G2, 40)])
-        .await;
     let res = s.try_predict(&s.alice, NAVI_FAZE, mvp(NAVI, 30)).await;
     assert_eq!(res.error_code(), "player_not_in_match");
     // A Bo1 offers an MVP Pick like any Match.
@@ -443,7 +444,9 @@ async fn a_lineup_change_keeps_the_pick_and_raises_the_warning_until_a_new_pick(
             })
             .collect(),
     };
-    s.announce(NAVI_FAZE, vec![standin, lineup(FAZE, 20)]).await;
+    s.app.source.put_lineups(MatchId(NAVI_FAZE), vec![standin, lineup(FAZE, 20)]);
+    s.minutes_before_start(60);
+    poller::tick(&s.app.state).await;
 
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(card["my_mvp_player_id"], NAVI_PLAYER, "kept: {card}");
@@ -475,8 +478,16 @@ async fn a_lineup_change_keeps_the_pick_and_raises_the_warning_until_a_new_pick(
 
     // The old lineup comes back: the new pick left, the warning follows it;
     // clearing the pick clears the warning.
-    s.announce(NAVI_FAZE, vec![lineup(NAVI, 10), lineup(FAZE, 20)])
-        .await;
+    // Seed the returned lineup while picks are still editable.
+    let mut db = s.app.state.db.acquire().await.unwrap();
+    kallbet::store::match_details::replace_lineups(
+        &mut db,
+        MatchId(NAVI_FAZE),
+        &[lineup(NAVI, 10), lineup(FAZE, 20)],
+    )
+    .await
+    .unwrap();
+    drop(db);
     assert_eq!(
         s.card(&s.alice, NAVI_FAZE).await["my_mvp_left_lineup"],
         true
@@ -623,10 +634,18 @@ async fn finished_series_stats_are_retried_and_both_top_players_score() {
     s.predict(&s.bob, NAVI_FAZE, mvp(FAZE, FAZE_PLAYER)).await;
     s.predict(&s.oracle, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER + 1))
         .await;
+    s.minutes_before_start(15);
+    poller::tick(&s.app.state).await;
     let id = MatchId(NAVI_FAZE);
     let attempts = s.app.source.fetch_match_details_calls(id);
     s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
-    s.app.clock.advance(Duration::hours(6));
+    s.app.clock.advance(Duration::hours(2));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts);
+    s.app.clock.advance(Duration::minutes(29));
+    poller::tick(&s.app.state).await;
+    assert_eq!(s.app.source.fetch_match_details_calls(id), attempts);
+    s.app.clock.advance(Duration::minutes(1));
     poller::tick(&s.app.state).await;
     assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 1);
     s.app.source.put_player_stats(
@@ -649,7 +668,7 @@ async fn finished_series_stats_are_retried_and_both_top_players_score() {
             .collect(),
         ),
     );
-    s.app.clock.advance(Duration::minutes(9));
+    s.app.clock.advance(Duration::minutes(59));
     poller::tick(&s.app.state).await;
     assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 1);
     s.app.clock.advance(Duration::minutes(1));
@@ -683,7 +702,7 @@ async fn finished_series_stats_are_retried_and_both_top_players_score() {
     assert_eq!(bob["playoff_points"], 1);
     assert_eq!(bob["percent_correct"], 0);
     assert_eq!(card["my_points"], 4);
-    s.app.clock.advance(Duration::minutes(10));
+    s.app.clock.advance(Duration::hours(1));
     poller::tick(&s.app.state).await;
     assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 2);
 }
@@ -707,6 +726,8 @@ async fn a_picked_player_absent_from_the_series_totals_is_void() {
     );
     s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
     s.app.clock.advance(Duration::hours(6));
+    poller::tick(&s.app.state).await;
+    s.app.clock.advance(Duration::minutes(30));
     poller::tick(&s.app.state).await;
     let card = s.card(&s.alice, NAVI_FAZE).await;
     assert_eq!(card["my_mvp_result"], "void");
@@ -869,6 +890,8 @@ async fn a_result_override_mvp_applies_in_its_league_only_and_its_removal_restor
     s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
     s.app.clock.advance(Duration::hours(6));
     poller::tick(&s.app.state).await;
+    s.app.clock.advance(Duration::minutes(30));
+    poller::tick(&s.app.state).await;
 
     let bob = &s.bob;
     let bob_in = |league: i64| async move {
@@ -936,6 +959,8 @@ async fn a_void_result_override_has_no_mvp() {
     s.app.source.finish(EventId(EVENT), id, "NAVI", (2, 0));
     s.app.clock.advance(Duration::hours(6));
     poller::tick(&s.app.state).await;
+    s.app.clock.advance(Duration::minutes(30));
+    poller::tick(&s.app.state).await;
     assert_eq!(s.card(&s.bob, NAVI_FAZE).await["my_mvp_result"], "correct");
 
     let res = s.override_result(NAVI_FAZE, json!({ "void": true })).await;
@@ -971,9 +996,11 @@ async fn a_result_override_with_an_mvp_outside_the_lineups_or_on_void_is_refused
     assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.text());
     assert_eq!(res.error_code(), "override_invalid");
 
+    s.app.source.put_lineups(
+        MatchId(VITALITY_G2),
+        vec![lineup(VITALITY, 30), lineup(G2, 40)],
+    );
     s.announce_navi_faze().await;
-    s.announce(VITALITY_G2, vec![lineup(VITALITY, 30), lineup(G2, 40)])
-        .await;
 
     for body in [
         json!({ "winner": NAVI, "mvp_player_id": 999 }),

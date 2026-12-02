@@ -16,7 +16,9 @@ pub(crate) struct LineupCandidate {
     pub actual_start: Option<DateTime<Utc>>,
     pub status: String,
     pub lineups_polled_at: Option<DateTime<Utc>>,
-    pub lineups_polled_after_lock: Option<bool>,
+    pub lineups_polled_after_lock: bool,
+    pub lineups_polled_before_lock: bool,
+    pub lineups_retry: bool,
 }
 
 pub(crate) async fn lineup_candidates(
@@ -24,20 +26,29 @@ pub(crate) async fn lineup_candidates(
     earliest: DateTime<Utc>,
     horizon: DateTime<Utc>,
     stats_cutoff: DateTime<Utc>,
+    earliest_start: DateTime<Utc>,
 ) -> Result<Vec<LineupCandidate>, sqlx::Error> {
     sqlx::query_as(
         "SELECT m.id, m.team_a, m.team_b, m.scheduled_start, m.actual_start, m.status,
-                p.lineups_polled_at, p.lineups_polled_after_lock
+                p.lineups_polled_at,
+                COALESCE(p.lineups_polled_after_lock, 0) AS lineups_polled_after_lock,
+                COALESCE(p.lineups_polled_before_lock, 0) AS lineups_polled_before_lock,
+                (COALESCE(p.lineups_retry, 0) OR 10 != (
+                    SELECT COUNT(*) FROM match_lineups l
+                    WHERE l.match_id = m.id AND l.team_id IN (m.team_a, m.team_b)
+                )) AS lineups_retry
          FROM matches m LEFT JOIN match_detail_polls p ON p.match_id = m.id
          WHERE m.id > 0 AND m.team_a IS NOT NULL AND m.team_b IS NOT NULL
            AND m.scheduled_start BETWEEN ? AND ?
-           AND (m.status != 'finished' OR m.finished_at > ?)
+           AND (m.status != 'finished' OR (m.finished_at > ?
+                AND COALESCE(m.actual_start, m.scheduled_start) >= ?))
            AND EXISTS (SELECT 1 FROM leagues l WHERE l.event_id = m.event_id AND l.archived_at IS NULL)
          ORDER BY m.scheduled_start, m.id",
     )
     .bind(earliest)
     .bind(horizon)
     .bind(stats_cutoff)
+    .bind(earliest_start)
     .fetch_all(db)
     .await
 }
@@ -51,6 +62,8 @@ pub(crate) struct StatsCandidate {
 pub(crate) async fn stats_candidates(
     db: &SqlitePool,
     now: DateTime<Utc>,
+    first_at: DateTime<Utc>,
+    earliest_start: DateTime<Utc>,
     cutoff: DateTime<Utc>,
     retry_at: DateTime<Utc>,
 ) -> Result<Vec<StatsCandidate>, sqlx::Error> {
@@ -59,12 +72,15 @@ pub(crate) async fn stats_candidates(
          FROM matches m LEFT JOIN match_detail_polls p ON p.match_id = m.id
          WHERE m.id > 0 AND m.status = 'finished'
            AND m.finished_at > ? AND m.finished_at <= ?
+           AND COALESCE(m.actual_start, m.scheduled_start) BETWEEN ? AND ?
            AND (p.stats_polled_at IS NULL OR p.stats_polled_at <= ?)
            AND NOT EXISTS (SELECT 1 FROM match_player_stats s WHERE s.match_id = m.id)
            AND EXISTS (SELECT 1 FROM leagues l WHERE l.event_id = m.event_id AND l.archived_at IS NULL)
          ORDER BY m.finished_at, m.id",
     )
     .bind(cutoff)
+    .bind(first_at)
+    .bind(earliest_start)
     .bind(now)
     .bind(retry_at)
     .fetch_all(db)
@@ -156,26 +172,36 @@ pub(crate) async fn record_lineup_poll(
     candidate: &LineupCandidate,
     now: DateTime<Utc>,
     after_lock: bool,
+    before_lock: bool,
     lineups: &[Lineup],
 ) -> Result<(), sqlx::Error> {
     let mut tx = crate::db::begin_write(db).await?;
+    let valid = valid_lineups(candidate.team_a, candidate.team_b, lineups);
     let updated = sqlx::query(
-        "INSERT INTO match_detail_polls (match_id, lineups_polled_at, lineups_polled_after_lock)
-         SELECT id, ?, ? FROM matches WHERE id = ? AND team_a = ? AND team_b = ?
+        "INSERT INTO match_detail_polls
+           (match_id, lineups_polled_at, lineups_polled_after_lock,
+            lineups_polled_before_lock, lineups_retry)
+         SELECT id, ?, ?, ?, ? FROM matches WHERE id = ? AND team_a = ? AND team_b = ?
          ON CONFLICT (match_id) DO UPDATE SET
            lineups_polled_at = excluded.lineups_polled_at,
-           lineups_polled_after_lock = excluded.lineups_polled_after_lock
+           lineups_polled_after_lock = COALESCE(match_detail_polls.lineups_polled_after_lock, 0)
+                                       OR excluded.lineups_polled_after_lock,
+           lineups_polled_before_lock = match_detail_polls.lineups_polled_before_lock
+                                        OR excluded.lineups_polled_before_lock,
+           lineups_retry = excluded.lineups_retry
          WHERE match_detail_polls.lineups_polled_at IS NULL
             OR match_detail_polls.lineups_polled_at < excluded.lineups_polled_at",
     )
     .bind(now)
     .bind(after_lock)
+    .bind(before_lock)
+    .bind(!valid)
     .bind(candidate.id)
     .bind(candidate.team_a)
     .bind(candidate.team_b)
     .execute(&mut *tx)
     .await?;
-    if updated.rows_affected() == 1 && valid_lineups(candidate.team_a, candidate.team_b, lineups) {
+    if updated.rows_affected() == 1 && valid {
         replace_lineups(&mut tx, candidate.id, lineups).await?;
     }
     tx.commit().await

@@ -88,7 +88,6 @@ async fn setup_with(final_match: bool) -> Setup {
     let token = res.json()["invite_token"].as_str().unwrap().to_string();
     let res = bob.post_empty(&format!("/api/invites/{token}/join")).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.text());
-    poller::tick(&app.state).await;
     app.source.put_lineups(
         MatchId(NAVI_FAZE),
         vec![lineup(NAVI, NAVI_PLAYER), lineup(FAZE, FAZE_PLAYER)],

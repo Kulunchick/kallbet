@@ -83,7 +83,6 @@ async fn setup() -> Setup {
             .await;
         assert_eq!(res.status, StatusCode::OK, "{}", res.text());
     }
-    poller::tick(&app.state).await;
     app.source.put_lineups(
         MatchId(NAVI_FAZE),
         vec![lineup(NAVI, NAVI_PLAYER), lineup(FAZE, FAZE_PLAYER)],

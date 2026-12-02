@@ -77,7 +77,7 @@ async fn lineups_follow_the_match_details_cadence() {
 
     app.source
         .put_lineups(GAME, vec![lineup(2, 20), lineup(1, 10)]);
-    app.clock.advance(Duration::minutes(29));
+    app.clock.advance(Duration::hours(4) - Duration::minutes(1));
     poller::tick(&app.state).await;
     assert_eq!(app.source.fetch_match_details_calls(GAME), 1);
     app.clock.advance(Duration::minutes(1));
@@ -89,12 +89,17 @@ async fn lineups_follow_the_match_details_cadence() {
     );
     assert_eq!(lineups["team_b"].as_array().unwrap().len(), 5);
 
-    app.clock.advance(Duration::hours(23));
+    assert_eq!(app.source.fetch_match_details_calls(GAME), 2);
+    app.clock
+        .advance(Duration::hours(18) + Duration::minutes(44));
+    poller::tick(&app.state).await;
+    assert_eq!(app.source.fetch_match_details_calls(GAME), 2);
+    app.clock.advance(Duration::minutes(1));
     poller::tick(&app.state).await;
     assert_eq!(app.source.fetch_match_details_calls(GAME), 3);
     app.source
         .put_lineups(GAME, vec![lineup(1, 30), lineup(2, 20)]);
-    app.clock.advance(Duration::minutes(15));
+    app.clock.advance(Duration::hours(1));
     poller::tick(&app.state).await;
     assert_eq!(app.source.fetch_match_details_calls(GAME), 4);
     assert_eq!(
@@ -213,4 +218,70 @@ async fn fallback_chain_returns_only_hltv_details() {
         chain.fetch_match_details(GAME).await,
         Err(SourceError::Stopped(_))
     ));
+}
+
+#[tokio::test]
+async fn detail_passes_skip_old_finishes_and_prioritize_four_due_pages() {
+    let app = TestApp::new().await;
+    let now = app.clock.now();
+    let mut event =
+        EventSnapshotBuilder::new(EVENT.0, "Test Major").stage(StageKind::Swiss, "Stage 1");
+    for id in 101..=173 {
+        event = event.swiss_match(id, (1, 0, 0), "NAVI", "FaZe", now + Duration::hours(2));
+    }
+    let snapshot = event.build(now);
+    app.source.put_event(snapshot.clone());
+    let member = app.user("alice").await;
+    let response = member
+        .post(
+            "/api/leagues",
+            &json!({"event_id": EVENT.0, "name": "Friends"}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    let db = &app.state.db;
+    {
+        let mut conn = db.acquire().await.unwrap();
+        kallbet::store::events::save_snapshot(&mut conn, &snapshot, now)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE matches SET status = 'finished', finished_at = ?, scheduled_start = ? WHERE id >= 108")
+        .bind(now)
+        .bind(now - Duration::hours(37))
+        .execute(db).await.unwrap();
+    // Actual Start takes precedence even if the Scheduled Start is recent.
+    sqlx::query("UPDATE matches SET scheduled_start = ?, actual_start = ? WHERE id = 108")
+        .bind(now)
+        .bind(now - Duration::hours(37))
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE matches SET status = 'finished', finished_at = ?, scheduled_start = ? WHERE id IN (101, 102)")
+        .bind(now - Duration::hours(1))
+        .bind(now - Duration::hours(3))
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO match_detail_polls (match_id, lineups_polled_at, lineups_polled_after_lock) VALUES (101, ?, 1), (102, ?, 1)")
+        .bind(now).bind(now).execute(db).await.unwrap();
+    for (id, minutes) in [(105, 0), (106, 45), (107, 46)] {
+        sqlx::query("UPDATE matches SET scheduled_start = ? WHERE id = ?")
+            .bind(now + Duration::minutes(minutes))
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    let counts = || {
+        (101..=173)
+            .filter(|&id| app.source.fetch_match_details_calls(MatchId(id)) != 0)
+            .collect::<Vec<_>>()
+    };
+    poller::match_details::step(&app.state).await.unwrap();
+    assert_eq!(counts(), [103, 105, 106, 107]);
+    poller::match_details::step(&app.state).await.unwrap();
+    assert_eq!(counts(), [101, 102, 103, 104, 105, 106, 107]);
+    for id in 101..=107 {
+        assert_eq!(app.source.fetch_match_details_calls(MatchId(id)), 1);
+    }
 }
