@@ -96,3 +96,12 @@ test("fails on an empty translation", () => {
   });
   assert.deepEqual(checkLocales(dir), ["ru/common.json: empty value for title"]);
 });
+
+test("fails on a translation whose characters were lost as ???", () => {
+  const dir = locales({
+    en: { common: { title: "Exact Score chance: {{percent}}%", ask: "Why?" } },
+    ru: { common: { title: "??????????? ?????: {{percent}}%", ask: "Почему?" } },
+    uk: { common: { title: "Імовірність: {{percent}}%", ask: "Чому?" } },
+  });
+  assert.deepEqual(checkLocales(dir), ["ru/common.json: lost characters (???) in title"]);
+});

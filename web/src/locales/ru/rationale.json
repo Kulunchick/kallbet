@@ -3,6 +3,6 @@
   "toWin": "{{team}} победит",
   "preliminaryChip": "Предварительно · {{note}}",
   "barLabel": "{{team}} {{percent}}%, {{opponent}} {{opponentPercent}}%",
-  "scoreChance": "??????????? ??????? ?????: {{percent}}%",
+  "scoreChance": "Вероятность точного счёта: {{percent}}%",
   "mvpForm": "Форма MVP: {{rating}}"
 }
