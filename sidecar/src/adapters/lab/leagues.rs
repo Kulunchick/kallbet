@@ -524,7 +524,7 @@ mod tests {
                 stats: &[],
                 mvp_override: None,
                 playoffs: false,
-                points: 1,
+                points: scoring::PointValues::default(),
             })
             .collect();
         let users = [UserId(0), UserId(1), UserId(2)];

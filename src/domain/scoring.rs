@@ -6,8 +6,10 @@
 //!
 //! A Prediction has parts (#77): the winner pick, and optional parts that each
 //! have their own module with `validate` and `judge` (`exact_score`, `mvp_pick`).
-//! [`judge_prediction`] gives one [`Verdict`] per part; every
-//! correct part is one Point, times the Stage's Points multiplier.
+//! [`judge_prediction`] gives one [`Verdict`] per part. A correct winner pick
+//! is worth the Stage's Points; a correct Exact Score and a correct MVP Pick
+//! are worth the League's Exact Score Points and MVP Pick Points, which the
+//! Stage's Points do not multiply (ADR-0007). See [`PointValues`].
 
 use chrono::{DateTime, Utc};
 
@@ -58,9 +60,36 @@ pub struct Judgement {
 }
 
 impl Judgement {
-    /// Points before the Stage's multiplier: one per correct part.
-    pub fn points(&self) -> u32 {
-        self.winner.points() + self.score.map_or(0, Verdict::points) + self.mvp.points()
+    /// The Points these verdicts earn: each correct part is worth its value in
+    /// `values`.
+    pub fn points(&self, values: PointValues) -> u32 {
+        self.winner.points() * values.winner
+            + self.score.map_or(0, Verdict::points) * values.exact_score
+            + self.mvp.points() * values.mvp
+    }
+}
+
+/// What each correct part of a Prediction is worth on one Match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointValues {
+    /// The Stage's Points (`league_stage_points`, default 1).
+    pub winner: u32,
+    /// The League's Exact Score Points (default 1), not multiplied by the
+    /// Stage's Points.
+    pub exact_score: u32,
+    /// The League's MVP Pick Points (default 1), not multiplied by the
+    /// Stage's Points.
+    pub mvp: u32,
+}
+
+impl Default for PointValues {
+    /// One Point per correct part: a League's values before any setting.
+    fn default() -> Self {
+        PointValues {
+            winner: 1,
+            exact_score: 1,
+            mvp: 1,
+        }
     }
 }
 
@@ -114,8 +143,8 @@ pub struct ScoredMatch<'a> {
     /// Match MVP set by a `result` Override in this League (#84).
     pub mvp_override: Option<i64>,
     pub playoffs: bool,
-    /// The Stage's Points multiplier.
-    pub points: u32,
+    /// What each correct part is worth on this Match.
+    pub points: PointValues,
 }
 
 /// One Member's row of the Leaderboard.
@@ -181,7 +210,7 @@ pub fn leaderboard(
                     pick.as_ref(),
                     now,
                 );
-                let points = judgement.points() * scored.points;
+                let points = judgement.points(scored.points);
                 row.points += points;
                 if scored.playoffs {
                     row.playoff_points += points;
@@ -297,7 +326,7 @@ mod tests {
                 stats: &[],
                 mvp_override: None,
                 playoffs: *playoffs,
-                points: 1,
+                points: PointValues::default(),
             })
             .collect();
         leaderboard(&members, &games, DateTime::UNIX_EPOCH, |user, game| {
@@ -382,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn a_correct_exact_score_is_one_more_point_times_the_multiplier_and_counts_in_playoffs() {
+    fn bonus_points_are_the_leagues_values_not_multiplied_by_the_stage_and_count_in_playoffs() {
         let won_2_1 = |id| Match {
             id: MatchId(id),
             score: Some(MatchScore {
@@ -392,6 +421,11 @@ mod tests {
             ..game(MatchStatus::Finished, Some(10))
         };
         let (group, playoff) = (won_2_1(1), won_2_1(2));
+        let values = |winner| PointValues {
+            winner,
+            exact_score: 3,
+            mvp: 0,
+        };
         let games = [
             ScoredMatch {
                 game: &group,
@@ -399,7 +433,7 @@ mod tests {
                 stats: &[],
                 mvp_override: None,
                 playoffs: false,
-                points: 1,
+                points: values(1),
             },
             ScoredMatch {
                 game: &playoff,
@@ -407,7 +441,7 @@ mod tests {
                 stats: &[],
                 mvp_override: None,
                 playoffs: true,
-                points: 2,
+                points: values(2),
             },
         ];
         let exact = Pick {
@@ -421,10 +455,31 @@ mod tests {
         let b = leaderboard(&[UserId(1)], &games, DateTime::UNIX_EPOCH, |_, _| {
             Some(exact)
         });
-        // (1 + 1) x 1 + (1 + 1) x 2.
-        assert_eq!((b[0].points, b[0].playoff_points), (6, 4));
+        // (1 + 3) + (2 + 3): the Stage's 2 multiplies only the winner pick.
+        assert_eq!((b[0].points, b[0].playoff_points), (9, 5));
         assert_eq!((b[0].correct, b[0].exact_scores), (2, 2));
         // % correct is about winner picks only.
         assert_eq!(b[0].percent_correct(), Some(100));
+    }
+
+    #[test]
+    fn each_correct_part_earns_its_own_value() {
+        let judgement = Judgement {
+            winner: Verdict::Correct,
+            score: Some(Verdict::Correct),
+            mvp: Verdict::Correct,
+        };
+        let values = PointValues {
+            winner: 2,
+            exact_score: 1,
+            mvp: 1,
+        };
+        assert_eq!(judgement.points(values), 4);
+        let wrong_score = Judgement {
+            score: Some(Verdict::Wrong),
+            ..judgement
+        };
+        assert_eq!(wrong_score.points(values), 3);
+        assert_eq!(judgement.points(PointValues { mvp: 0, ..values }), 3);
     }
 }

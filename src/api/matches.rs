@@ -509,7 +509,7 @@ pub fn view_for(
                     my_result: judgement.winner,
                     my_score_result: judgement.score,
                     my_mvp_result: judgement.mvp,
-                    my_points: judgement.points() * matches.points_for(game.stage),
+                    my_points: judgement.points(matches.point_values(game.stage)),
                     source: (!added).then_some(m.source),
                     updated_at: m.updated_at,
                     overridden: matches.overrides.of(game.id).fields(),

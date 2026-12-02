@@ -5,6 +5,7 @@ import { Link, useNavigate } from "react-router";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { deleteLeague, type LeagueDetail } from "./api";
 import { ChevronDown, ChevronRight } from "./icons";
+import { BonusPointsForm } from "./BonusPointsForm";
 import { StagePointsForm } from "./StagePointsForm";
 
 const summary =
@@ -16,8 +17,8 @@ const press =
 
 /**
  * League Admin tools in one collapsed disclosure, so the page keeps a single
- * primary action: Overrides, Points per Stage (creator only) and Delete League
- * (creator only). The delete dialog is outside the `<details>` so it opens even
+ * primary action: Overrides, Points per Stage (creator only), Exact Score and
+ * MVP Pick Points (creator only) and Delete League (creator only). The delete dialog is outside the `<details>` so it opens even
  * if the disclosure is closed behind it.
  */
 export function AdminTools({ league, reload }: { league: LeagueDetail; reload: () => void }) {
@@ -53,6 +54,19 @@ export function AdminTools({ league, reload }: { league: LeagueDetail; reload: (
                 <ChevronDown className="shrink-0 text-mute transition-transform duration-200 ease-out group-open/stages:rotate-180 motion-reduce:transition-none" />
               </summary>
               <StagePointsForm key={league.id} league={league} reload={reload} />
+            </details>
+          )}
+
+          {league.is_creator && (
+            <details className="group/bonus border-t border-line">
+              <summary className={`${summary} min-h-14 py-2 ${press}`}>
+                <span className={rowText}>
+                  <span className="font-medium text-fg">{t("bonusPoints.rowTitle")}</span>
+                  <span className={hint}>{t("bonusPoints.rowHint")}</span>
+                </span>
+                <ChevronDown className="shrink-0 text-mute transition-transform duration-200 ease-out group-open/bonus:rotate-180 motion-reduce:transition-none" />
+              </summary>
+              <BonusPointsForm key={league.id} league={league} reload={reload} />
             </details>
           )}
 

@@ -21,6 +21,60 @@ pub struct League {
     pub created_at: DateTime<Utc>,
 }
 
+/// A League's Exact Score Points and MVP Pick Points (ADR-0007): what a
+/// correct Exact Score and a correct MVP Pick are worth, whatever the Stage's
+/// Points. 1 and 1 until set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow, serde::Serialize, serde::Deserialize)]
+pub struct BonusPoints {
+    pub exact_score_points: u32,
+    pub mvp_points: u32,
+}
+
+impl Default for BonusPoints {
+    fn default() -> Self {
+        BonusPoints {
+            exact_score_points: 1,
+            mvp_points: 1,
+        }
+    }
+}
+
+impl BonusPoints {
+    /// The largest value either setting may take.
+    pub const MAX: u32 = 10;
+}
+
+/// The League's [`BonusPoints`], or the defaults when none were set.
+pub async fn bonus_points<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    league: LeagueId,
+) -> Result<BonusPoints, sqlx::Error> {
+    let row: Option<BonusPoints> = sqlx::query_as(
+        "SELECT exact_score_points, mvp_points FROM league_bonus_points WHERE league_id = ?",
+    )
+    .bind(league)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.unwrap_or_default())
+}
+
+/// Stores the League's [`BonusPoints`] (each within `0..=BonusPoints::MAX`).
+pub async fn set_bonus_points<'e>(
+    db: impl Executor<'e, Database = Sqlite>,
+    league: LeagueId,
+    points: BonusPoints,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO league_bonus_points (league_id, exact_score_points, mvp_points)          VALUES (?, ?, ?)          ON CONFLICT (league_id) DO UPDATE SET            exact_score_points = excluded.exact_score_points, mvp_points = excluded.mvp_points",
+    )
+    .bind(league)
+    .bind(points.exact_score_points)
+    .bind(points.mvp_points)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 const LEAGUE_COLUMNS: &str =
     "id, event_id, name, creator_id, invite_token, archived_at, created_at";
 
@@ -406,4 +460,53 @@ pub async fn member_count(db: &SqlitePool, league: LeagueId) -> Result<i64, sqlx
             .fetch_one(db)
             .await?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    use super::*;
+
+    /// A League stored before migration 9900 (ADR-0007) has no
+    /// `league_bonus_points` row and reads the defaults, 1 and 1.
+    #[tokio::test]
+    async fn a_league_from_before_the_bonus_points_migration_reads_one_and_one() {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut before = sqlx::migrate!();
+        before.migrations = Cow::Owned(
+            before
+                .migrations
+                .iter()
+                .filter(|m| m.version < 9900)
+                .cloned()
+                .collect(),
+        );
+        before.run(&db).await.unwrap();
+        for statement in [
+            "INSERT INTO users (id, telegram_id, nickname, created_at) \
+             VALUES (1, 1, 'alice', '2026-12-01T00:00:00Z')",
+            "INSERT INTO events (id, name) VALUES (8302, 'Major')",
+            "INSERT INTO leagues (id, event_id, name, creator_id, invite_token, created_at) \
+             VALUES (7, 8302, 'Friends', 1, 'token', '2026-12-01T00:00:00Z')",
+        ] {
+            sqlx::query(statement).execute(&db).await.unwrap();
+        }
+
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        assert_eq!(
+            bonus_points(&db, LeagueId(7)).await.unwrap(),
+            BonusPoints {
+                exact_score_points: 1,
+                mvp_points: 1,
+            }
+        );
+    }
 }

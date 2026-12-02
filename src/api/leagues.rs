@@ -19,13 +19,14 @@ use crate::error::{ApiError, ApiResult};
 use crate::league_matches;
 use crate::state::AppState;
 use crate::store::events as event_store;
-use crate::store::leagues::{self, League, Membership};
+use crate::store::leagues::{self, BonusPoints, League, Membership};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/leagues", post(create).get(list_mine))
         .route("/leagues/{id}", get(show))
         .route("/leagues/{id}/stage-points", put(set_stage_points))
+        .route("/leagues/{id}/bonus-points", put(set_bonus_points))
         .route("/leagues/{id}/invite/reissue", post(reissue_invite))
         .route("/leagues/{id}/leave", post(leave))
         .route("/leagues/{id}/delete", post(delete_league))
@@ -105,6 +106,12 @@ struct LeagueDetail {
     stages: Vec<Stage>,
     matches_pending: bool,
     stage_points: Vec<StagePoints>,
+    /// What a correct Exact Score earns (ADR-0007); not multiplied by
+    /// `stage_points`.
+    exact_score_points: u32,
+    /// What a correct MVP Pick earns (ADR-0007); not multiplied by
+    /// `stage_points`.
+    mvp_points: u32,
     /// Only League Admins get the Invite Link secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     invite_token: Option<String>,
@@ -135,10 +142,13 @@ async fn detail(
     .bind(league.id)
     .fetch_all(&state.db)
     .await?;
+    let bonus = leagues::bonus_points(&state.db, league.id).await?;
     Ok(LeagueDetail {
         matches_pending: view.matches.is_empty(),
         stages: view.stages,
         stage_points,
+        exact_score_points: bonus.exact_score_points,
+        mvp_points: bonus.mvp_points,
         id: league.id,
         name: league.name,
         event,
@@ -188,6 +198,40 @@ async fn set_stage_points(
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/leagues/{id}/bonus-points` `{"exact_score_points", "mvp_points"}`:
+/// the League's Exact Score Points and MVP Pick Points (ADR-0007). Gated like
+/// [`set_stage_points`]: the creator only. Both fields are required whole
+/// numbers in `0..=10`; anything else is 422 `bonus_points_invalid`. Points
+/// are computed on read, so every Match is recalculated at once.
+async fn set_bonus_points(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<LeagueId>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<StatusCode> {
+    let (league, _) = require_member(&state, &user, id).await?;
+    if league.creator_id != user.id {
+        return Err(ApiError::forbidden());
+    }
+    let points =
+        parse_bonus_points(&body).ok_or(ApiError::unprocessable("bonus_points_invalid"))?;
+    leagues::set_bonus_points(&state.db, league.id, points).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn parse_bonus_points(body: &serde_json::Value) -> Option<BonusPoints> {
+    let field = |name| {
+        body.get(name)?
+            .as_u64()
+            .filter(|&n| n <= u64::from(BonusPoints::MAX))
+            .map(|n| n as u32)
+    };
+    Some(BonusPoints {
+        exact_score_points: field("exact_score_points")?,
+        mvp_points: field("mvp_points")?,
+    })
 }
 
 #[derive(Deserialize)]

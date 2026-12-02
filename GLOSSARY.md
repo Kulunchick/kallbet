@@ -69,7 +69,7 @@ A Member's choice of the winning team for one Match (the winner pick), with an o
 _Avoid_: Bet, stake, wager
 
 **Exact Score**:
-An optional part of a Prediction: the series map score of a Bo3 or Bo5 Match in favour of the team the Member picked to win (2-0 or 2-1 in a Bo3; 3-0, 3-1 or 3-2 in a Bo5). A Bo1 has none. A correct one earns one more Point; it is Void when the Match is Void, or when no map score is known 24 hours after the Match finished. A Member with a winner pick may set, change or clear it until the Hard Lock, even after the Lock, without changing the winner pick; other Members see it only from the Hard Lock on.
+An optional part of a Prediction: the series map score of a Bo3 or Bo5 Match in favour of the team the Member picked to win (2-0 or 2-1 in a Bo3; 3-0, 3-1 or 3-2 in a Bo5). A Bo1 has none. A correct one earns the League's Exact Score Points (default 1); it is Void when the Match is Void, or when no map score is known 24 hours after the Match finished. A Member with a winner pick may set, change or clear it until the Hard Lock, even after the Lock, without changing the winner pick; other Members see it only from the Hard Lock on.
 _Avoid_: Correct score, scoreline (in names, the API and the UI)
 
 **MVP Pick**:
@@ -108,7 +108,7 @@ A single forecast within a Pick'em (e.g. "Team X goes 3-0").
 ### Scoring
 
 **Point**:
-One unit of score, earned for each correct winner pick, Exact Score, MVP Pick or Pick. Match Points and Pick'em Points are tallied separately.
+One unit of score. A correct winner pick earns the Stage's Points (default 1); a correct Exact Score earns the League's Exact Score Points and a correct MVP Pick the League's MVP Pick Points (each 0 to 10, default 1, never multiplied by the Stage's Points; ADR-0007); a correct Pick earns one. Match Points and Pick'em Points are tallied separately.
 
 **Leaderboard**:
 The ranking of a League's Members by Match Points, with Playoff Points shown alongside; equal Points share a place.

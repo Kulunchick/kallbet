@@ -627,7 +627,7 @@ async fn a_map_score_arriving_within_24_hours_decides_the_exact_score() {
 }
 
 #[tokio::test]
-async fn the_bonus_point_follows_the_stage_multiplier_and_counts_in_playoff_points() {
+async fn the_bonus_point_is_not_multiplied_by_the_stage_and_counts_in_playoff_points() {
     let s = setup().await;
     let res = s
         .alice
@@ -666,11 +666,12 @@ async fn the_bonus_point_follows_the_stage_multiplier_and_counts_in_playoff_poin
     s.app.clock.set(s.start + Duration::days(3));
     poller::tick(&s.app.state).await;
 
-    assert_eq!(s.card(&s.alice, SEMI).await["my_points"], 6);
+    // ADR-0007: the Stage's Points multiply the winner pick only.
+    assert_eq!(s.card(&s.alice, SEMI).await["my_points"], 4);
     let alice = s.leaderboard_row(&s.alice, "alice").await;
-    // Swiss: 1 (winner); Playoffs: (1 + 1) x 3.
-    assert_eq!(alice["points"], 7, "{alice}");
-    assert_eq!(alice["playoff_points"], 6);
+    // Swiss: 1 (winner); Playoffs: 1 x 3 + 1.
+    assert_eq!(alice["points"], 5, "{alice}");
+    assert_eq!(alice["playoff_points"], 4);
     assert_eq!(alice["exact_scores"], 1);
     assert_eq!(alice["percent_correct"], 100, "winner picks only");
     let bob = s.leaderboard_row(&s.alice, "bob").await;

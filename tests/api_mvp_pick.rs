@@ -678,10 +678,11 @@ async fn finished_series_stats_are_retried_and_both_top_players_score() {
         .find(|r| r["nickname"] == "bob")
         .unwrap();
     assert_eq!(bob["mvps"], 1);
-    assert_eq!(bob["points"], 3);
-    assert_eq!(bob["playoff_points"], 3);
+    // ADR-0007: the MVP Pick's Point is not multiplied by the Stage's 3.
+    assert_eq!(bob["points"], 1);
+    assert_eq!(bob["playoff_points"], 1);
     assert_eq!(bob["percent_correct"], 0);
-    assert_eq!(card["my_points"], 6);
+    assert_eq!(card["my_points"], 4);
     s.app.clock.advance(Duration::minutes(10));
     poller::tick(&s.app.state).await;
     assert_eq!(s.app.source.fetch_match_details_calls(id), attempts + 2);
