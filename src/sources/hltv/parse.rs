@@ -17,6 +17,7 @@ use crate::domain::{
     DataSourceKind, Event, EventId, EventSnapshot, Match, MatchFormat, MatchId, MatchPlacement,
     MatchScore, MatchStatus, Stage, StageKind, StageOrdinal, Team, TeamId,
 };
+use crate::domain::model::ListedMatch;
 use crate::ports::SourceError;
 
 /// One parsed HLTV event page (`/events/<id>/<slug>`).
@@ -226,6 +227,7 @@ pub fn snapshot(
     }
 
     Ok(EventSnapshot {
+        listed_matches: Vec::new(),
         event: Event {
             id: main.event.id,
             name: main.event.name.clone(),
@@ -742,8 +744,12 @@ fn is_stage_slug_of(slug: &str, parent: &str) -> bool {
 }
 
 /// The Matches being played right now, from `https://www.hltv.org/matches`.
-/// Event pages do not say reliably whether a Match is live; this list does.
 pub fn live_matches(html: &str) -> Result<Vec<MatchId>, SourceError> {
+    match_listing(html).map(|(live, _)| live)
+}
+
+/// Live ids and upcoming entries with both teams and a start time.
+pub fn match_listing(html: &str) -> Result<(Vec<MatchId>, Vec<ListedMatch>), SourceError> {
     let doc = Html::parse_document(html);
     if is_challenge(&doc) {
         return Err(SourceError::Unavailable(
@@ -755,7 +761,16 @@ pub fn live_matches(html: &str) -> Result<Vec<MatchId>, SourceError> {
         return Err(parse_error("not the HLTV match list (no matches)".into()));
     }
     let mut live = Vec::new();
+    let mut upcoming = Vec::new();
     for w in wrappers {
+        if w.value().attr("live") == Some("false") {
+            if let Some(game) = listed_match(w)
+                && !upcoming.contains(&game)
+            {
+                upcoming.push(game);
+            }
+            continue;
+        }
         if w.value().attr("live") != Some("true") {
             continue;
         }
@@ -768,7 +783,42 @@ pub fn live_matches(html: &str) -> Result<Vec<MatchId>, SourceError> {
             live.push(id);
         }
     }
-    Ok(live)
+    Ok((live, upcoming))
+}
+
+fn listed_match(wrapper: ElementRef<'_>) -> Option<ListedMatch> {
+    let id: i64 = wrapper.value().attr("data-match-id")?.parse().ok()?;
+    let teams = [
+        first_text(wrapper, ".match-team.team1 .match-teamname")?,
+        first_text(wrapper, ".match-team.team2 .match-teamname")?,
+    ];
+    let start = wrapper
+        .select(&sel(".match-time[data-unix]"))
+        .next()?
+        .value()
+        .attr("data-unix")?
+        .parse()
+        .ok()?;
+    let event_id = wrapper
+        .value()
+        .attr("data-event-id")
+        .or_else(|| {
+            wrapper
+                .select(&sel(".match-event[data-event-id]"))
+                .next()?
+                .value()
+                .attr("data-event-id")
+        })
+        .filter(|id| !id.is_empty())
+        .map(|id| id.parse().map(EventId))
+        .transpose()
+        .ok()?;
+    (id > 0).then_some(ListedMatch {
+        id: MatchId(id),
+        teams,
+        scheduled_start: DateTime::from_timestamp_millis(start)?,
+        event_id,
+    })
 }
 
 pub(crate) fn parse_error(message: String) -> SourceError {

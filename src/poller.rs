@@ -23,7 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::db;
 use crate::domain::league::final_decided;
 use crate::domain::scoring::Verdict;
-use crate::domain::{EventId, EventSnapshot, Match, MatchStatus};
+use crate::domain::{DataSourceKind, EventId, EventSnapshot, Match, MatchStatus};
 use crate::league_matches::{self, LeagueMatches};
 use crate::notifications;
 use crate::state::AppState;
@@ -201,6 +201,14 @@ async fn save_snapshot(state: &AppState, snapshot: &EventSnapshot) -> Result<(),
         }
     }
     events::save_snapshot(&mut tx, snapshot, now).await?;
+    if snapshot.source == DataSourceKind::Hltv {
+        crate::store::external_ids::adopt_listed_matches(
+            &mut tx,
+            snapshot,
+            Duration::hours(state.config.match_window_hours),
+        )
+        .await?;
+    }
     tx.commit().await
 }
 

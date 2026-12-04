@@ -133,6 +133,7 @@ impl EventSnapshotBuilder {
 
     pub fn build(self, fetched_at: DateTime<Utc>) -> EventSnapshot {
         EventSnapshot {
+            listed_matches: Vec::new(),
             event: self.event,
             stages: self.stages,
             teams: self.teams,

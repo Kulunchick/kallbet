@@ -268,6 +268,17 @@ fn the_live_list_shows_which_matches_are_being_played() {
 }
 
 #[test]
+fn the_match_listing_has_upcoming_teams_start_and_event() {
+    let (live, upcoming) = parse::match_listing(&fixture("matches.html")).unwrap();
+    let game = upcoming.iter().find(|game| game.id == MatchId(2400277)).unwrap();
+    assert_eq!(game.teams, ["BAKS", "Butterfly"]);
+    assert_eq!(game.scheduled_start, ms(1795284900000));
+    assert_eq!(game.event_id, Some(EventId(9472)));
+    assert_eq!(upcoming.iter().filter(|game| game.id == MatchId(2400529)).count(), 1);
+    assert!(upcoming.iter().all(|game| !live.contains(&game.id)));
+}
+
+#[test]
 fn a_swiss_event_with_playoffs_has_live_upcoming_and_tbd_bracket_matches() {
     let event = page("event-9469-swiss-plus-playoffs.html");
     let snapshot = parse::snapshot(&event, &[], &[], ms(0)).unwrap();
