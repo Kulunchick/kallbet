@@ -21,7 +21,7 @@ pub mod logos;
 pub mod parse;
 
 pub use chrome::ChromePages;
-pub(crate) use details::production_guard;
+
 pub use logos::LogoCache;
 use parse::EventPage;
 
@@ -39,11 +39,20 @@ pub trait PageLoader: Send + Sync {
     async fn load(&self, url: &str) -> Result<String, SourceError>;
 }
 
+/// How Match pages are fetched.
+enum Details {
+    /// The guarded HTTP client of `hltv-client` (stop rule, budget).
+    Guarded(Arc<hltv_client::GuardedClient>, SqlitePool),
+    /// The same Chrome loader as the Event pages, with a back-off and a
+    /// daily cap (production since 2026-12-04, see `details::fetch_via_pages`).
+    Pages(SqlitePool),
+}
+
 pub struct HltvSource {
     pages: Arc<dyn PageLoader>,
     clock: Arc<dyn Clock>,
     logos: Option<LogoCache>,
-    details: Option<(Arc<hltv_client::GuardedClient>, SqlitePool)>,
+    details: Option<Details>,
     /// Pages of Stage events HLTV marks as finished: they no longer change.
     finished_stages: Mutex<HashMap<EventId, EventPage>>,
 }
@@ -71,7 +80,14 @@ impl HltvSource {
         client: Arc<hltv_client::GuardedClient>,
         db: SqlitePool,
     ) -> Self {
-        self.details = Some((client, db));
+        self.details = Some(Details::Guarded(client, db));
+        self
+    }
+
+    /// Fetches HLTV Match pages through this source's own page loader
+    /// (headless Chrome in production).
+    pub fn with_match_details_via_pages(mut self, db: SqlitePool) -> Self {
+        self.details = Some(Details::Pages(db));
         self
     }
 
@@ -102,8 +118,14 @@ impl HltvSource {
 #[async_trait]
 impl MatchSource for HltvSource {
     async fn fetch_match_details(&self, id: MatchId) -> Result<MatchDetails, SourceError> {
-        let (client, db) = self.details.as_ref().ok_or(SourceError::NotConfigured)?;
-        details::fetch(client, db, id, self.clock.as_ref()).await
+        match self.details.as_ref().ok_or(SourceError::NotConfigured)? {
+            Details::Guarded(client, db) => {
+                details::fetch(client, db, id, self.clock.as_ref()).await
+            }
+            Details::Pages(db) => {
+                details::fetch_via_pages(self.pages.as_ref(), db, id, self.clock.as_ref()).await
+            }
+        }
     }
 
     async fn list_events(&self) -> Result<Vec<Event>, SourceError> {
