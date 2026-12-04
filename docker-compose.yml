@@ -20,6 +20,8 @@ services:
       KALLBET_DEV_LOGIN: "false"
       # Where the HLTV adapter (ticket #8) finds Chrome.
       KALLBET_CHROME_URL: http://chrome:9222
+      # HLTV Match pages (lineups, ratings) go through FlareSolverr (docs/deploy.md).
+      KALLBET_FLARESOLVERR_URL: http://flaresolverr:8191
       # Downloaded team logos, on the data volume (ticket #8).
       KALLBET_LOGO_DIR: /data/logos
     ports:
@@ -29,6 +31,7 @@ services:
       - kallbet-data:/data
     depends_on:
       - chrome
+      - flaresolverr
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8095/api/health"]
       interval: 30s
@@ -51,6 +54,22 @@ services:
         max-file: "3"
     shm_size: 256m
     mem_limit: 768m
+    networks: [internal]
+
+  flaresolverr:
+    # Loads HLTV Match pages for the app (operator decision 2026-12-04,
+    # docs/deploy.md). No `ports:`; only the app reaches it.
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      LOG_LEVEL: info
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 1g
     networks: [internal]
 
   # Optional AI sidecar (spec #21, docs/sidecar.md). Off unless the `sidecar`

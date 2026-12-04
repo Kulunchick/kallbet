@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::poller;
 use crate::ports::{Clock, MatchSource, Notifier, SystemClock, TelegramNotifier};
 use crate::sources::fallback::{FallbackSettings, FallbackSource};
-use crate::sources::hltv::{ChromePages, HltvSource, LogoCache};
+use crate::sources::hltv::{ChromePages, FlareSolverrPages, HltvSource, LogoCache, PageLoader};
 use crate::sources::liquipedia::LiquipediaSource;
 use crate::sources::pandascore::PandaScoreSource;
 use crate::state::AppState;
@@ -38,11 +38,16 @@ pub fn match_source(
     );
     match &config.chrome_url {
         Some(url) => {
-            // Match details go through the same Chrome as the Event pages
-            // (operator decision 2026-12-04, docs/deploy.md).
-            let hltv = HltvSource::new(Arc::new(ChromePages::new(url.clone())), clock.clone())
+            // Match pages go through FlareSolverr when configured, else through
+            // the Event pages' Chrome (operator decision 2026-12-04, docs/deploy.md).
+            let chrome: Arc<dyn PageLoader> = Arc::new(ChromePages::new(url.clone()));
+            let details: Arc<dyn PageLoader> = match &config.flaresolverr_url {
+                Some(base) => Arc::new(FlareSolverrPages::new(base)),
+                None => chrome.clone(),
+            };
+            let hltv = HltvSource::new(chrome, clock.clone())
                 .with_logos(LogoCache::new(config.logo_dir.clone()))
-                .with_match_details_via_pages(db.clone());
+                .with_match_details_via(details, db.clone());
             chain = chain.with_primary(Arc::new(hltv));
         }
         None => tracing::warn!("KALLBET_CHROME_URL is unset: the HLTV Data Source is skipped"),

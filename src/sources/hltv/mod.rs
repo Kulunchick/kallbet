@@ -16,11 +16,13 @@ use crate::domain::{Event, EventId, EventSnapshot, MatchId};
 use crate::ports::{Clock, MatchDetails, MatchSource, SourceError};
 
 pub mod chrome;
+pub mod flaresolverr;
 mod details;
 pub mod logos;
 pub mod parse;
 
 pub use chrome::ChromePages;
+pub use flaresolverr::FlareSolverrPages;
 
 pub use logos::LogoCache;
 use parse::EventPage;
@@ -45,7 +47,7 @@ enum Details {
     Guarded(Arc<hltv_client::GuardedClient>, SqlitePool),
     /// The same Chrome loader as the Event pages, with a back-off and a
     /// daily cap (production since 2026-12-04, see `details::fetch_via_pages`).
-    Pages(SqlitePool),
+    Pages(Arc<dyn PageLoader>, SqlitePool),
 }
 
 pub struct HltvSource {
@@ -84,10 +86,10 @@ impl HltvSource {
         self
     }
 
-    /// Fetches HLTV Match pages through this source's own page loader
-    /// (headless Chrome in production).
-    pub fn with_match_details_via_pages(mut self, db: SqlitePool) -> Self {
-        self.details = Some(Details::Pages(db));
+    /// Fetches HLTV Match pages through `pages` (FlareSolverr in production,
+    /// or the Event pages' own Chrome loader).
+    pub fn with_match_details_via(mut self, pages: Arc<dyn PageLoader>, db: SqlitePool) -> Self {
+        self.details = Some(Details::Pages(pages, db));
         self
     }
 
@@ -122,8 +124,8 @@ impl MatchSource for HltvSource {
             Details::Guarded(client, db) => {
                 details::fetch(client, db, id, self.clock.as_ref()).await
             }
-            Details::Pages(db) => {
-                details::fetch_via_pages(self.pages.as_ref(), db, id, self.clock.as_ref()).await
+            Details::Pages(pages, db) => {
+                details::fetch_via_pages(pages.as_ref(), db, id, self.clock.as_ref()).await
             }
         }
     }
