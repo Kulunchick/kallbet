@@ -34,6 +34,10 @@ pub struct Config {
     /// HLTV adapter loads pages with (`http://chrome:9222` in compose). Unset
     /// means the HLTV adapter is skipped.
     pub chrome_url: Option<String>,
+    /// `KALLBET_FLARESOLVERR_URL`: a FlareSolverr service (`http://flaresolverr:8191`
+    /// in compose) that HLTV Match pages are loaded through. Unset: Match pages
+    /// go through the Chrome of `KALLBET_CHROME_URL`.
+    pub flaresolverr_url: Option<String>,
     /// `KALLBET_LOGO_DIR`: where downloaded team logos are kept, default
     /// `logos`.
     pub logo_dir: PathBuf,
@@ -140,6 +144,7 @@ impl Config {
             pandascore_token: get("PANDASCORE_TOKEN"),
             bot_secret: get("KALLBET_BOT_SECRET"),
             chrome_url: get("KALLBET_CHROME_URL"),
+            flaresolverr_url: get("KALLBET_FLARESOLVERR_URL"),
             logo_dir: get("KALLBET_LOGO_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("logos")),
@@ -158,6 +163,7 @@ impl Config {
             pandascore_token: None,
             bot_secret: Some(crate::testing::TEST_BOT_SECRET.into()),
             chrome_url: None,
+            flaresolverr_url: None,
             logo_dir: PathBuf::from("logos"),
             breaker_failures: 3,
             breaker_open_minutes: 15,
@@ -199,6 +205,7 @@ impl fmt::Debug for Config {
             .field("pandascore_token", &redact(&self.pandascore_token))
             .field("bot_secret", &redact(&self.bot_secret))
             .field("chrome_url", &self.chrome_url.as_deref().map(url_origin))
+            .field("flaresolverr_url", &self.flaresolverr_url.as_deref().map(url_origin))
             .field("logo_dir", &self.logo_dir)
             .field("breaker_failures", &self.breaker_failures)
             .field("breaker_open_minutes", &self.breaker_open_minutes)

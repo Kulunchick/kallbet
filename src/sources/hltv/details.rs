@@ -692,8 +692,8 @@ mod tests {
         seed_matches(&app, 3).await;
         let pages = ScriptedPages::serving(None);
         app.state.source = Arc::new(
-            HltvSource::new(pages.clone(), app.clock.clone())
-                .with_match_details_via_pages(app.state.db.clone()),
+            HltvSource::new(Arc::new(NoEventPages), app.clock.clone())
+                .with_match_details_via(pages.clone(), app.state.db.clone()),
         );
         crate::poller::match_details::step(&app.state).await.unwrap();
         // The first failure backs off; the other due Matches are not loaded.
