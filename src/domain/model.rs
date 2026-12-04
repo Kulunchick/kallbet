@@ -191,8 +191,19 @@ pub struct EventSnapshot {
     /// Every team referenced by `matches`.
     pub teams: Vec<Team>,
     pub matches: Vec<Match>,
+    /// Upcoming listing entries used to identify existing local Matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed_matches: Vec<ListedMatch>,
     pub source: DataSourceKind,
     pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedMatch {
+    pub id: MatchId,
+    pub teams: [String; 2],
+    pub scheduled_start: DateTime<Utc>,
+    pub event_id: Option<EventId>,
 }
 
 impl EventSnapshot {

@@ -104,6 +104,19 @@ async fn the_live_list_marks_matches_being_played() {
 }
 
 #[tokio::test]
+async fn the_existing_listing_load_supplies_upcoming_matches_for_the_fetched_event() {
+    let pages = Arc::new(SavedPages::cologne());
+    let snapshot = source(&pages).fetch_event(EventId(9469)).await.unwrap();
+
+    assert!(snapshot.listed_matches.iter().any(|game| game.id == MatchId(2400367)));
+    assert!(snapshot.listed_matches.iter().all(|game| game.id != MatchId(2400277)));
+    assert_eq!(
+        pages.loaded().iter().filter(|url| url.as_str() == "https://www.hltv.org/matches").count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn the_event_list_comes_from_the_events_page() {
     let pages = Arc::new(SavedPages::cologne());
     let hltv = source(&pages);

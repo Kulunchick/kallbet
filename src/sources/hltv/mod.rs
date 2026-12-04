@@ -121,8 +121,17 @@ impl MatchSource for HltvSource {
         for link in main.stage_events() {
             stage_pages.push(self.stage_page(link.id, &link.slug).await?);
         }
-        let live = parse::live_matches(&self.pages.load(&format!("{BASE}/matches")).await?)?;
-        let snapshot = parse::snapshot(&main, &stage_pages, &live, self.clock.now())?;
+        let listing = self.pages.load(&format!("{BASE}/matches")).await?;
+        let (live, upcoming) = parse::match_listing(&listing)?;
+        let mut snapshot = parse::snapshot(&main, &stage_pages, &live, self.clock.now())?;
+        snapshot.listed_matches = upcoming
+            .into_iter()
+            .filter(|game| {
+                game.event_id.is_none_or(|event| {
+                    event == main.event.id || stage_pages.iter().any(|stage| stage.event.id == event)
+                })
+            })
+            .collect();
 
         if let Some(logos) = &self.logos {
             for team in &snapshot.teams {

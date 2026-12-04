@@ -78,6 +78,8 @@ Logs: `docker compose logs -f kallbet`.
 
 ## HLTV impersonation build
 
+The server's Event poller can adopt local fallback Matches using the upcoming entries in the existing HLTV `/matches` load. Look for `adopted local Match from HLTV listing` with the Event ID and both Match IDs. Debug logs report missing or ambiguous candidates and already-stored IDs.
+
 HLTV collection on the server (spec #67) goes only through the shared `hltv-client` crate's iOS-impersonating transport (`wreq` on BoringSSL). It is a Cargo feature, off by default, so the default images do not change:
 
 | Binary | Feature | Image |

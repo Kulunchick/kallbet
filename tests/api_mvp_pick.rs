@@ -8,9 +8,10 @@
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
+use kallbet::domain::model::ListedMatch;
 use kallbet::domain::{EventId, MatchFormat, MatchId, StageKind, TeamId};
 use kallbet::poller;
-use kallbet::ports::{Clock, Lineup, LineupPlayer, SeriesPlayerTotal, SourceError};
+use kallbet::ports::{Clock, Lineup, LineupPlayer, MatchSource, SeriesPlayerTotal, SourceError};
 use kallbet::testing::{EventSnapshotBuilder, TestApp, TestClient, TestResponse};
 use serde_json::{Value, json};
 
@@ -221,6 +222,89 @@ fn pick_of<'a>(card: &'a Value, nickname: &str) -> Option<&'a Value> {
 
 fn mvp(team: i64, player: i64) -> Value {
     json!({ "team_id": team, "mvp_player_id": player })
+}
+
+async fn listing_setup() -> (Setup, kallbet::domain::EventSnapshot, ListedMatch) {
+    let setup = setup().await;
+    let mut snapshot = setup.app.source.fetch_event(EventId(EVENT)).await.unwrap();
+    snapshot.matches.retain(|game| game.id != MatchId(NAVI_FAZE));
+    assert!(
+        kallbet::store::external_ids::rekey_match(
+            &setup.app.state.db,
+            MatchId(NAVI_FAZE),
+            MatchId(-1),
+        )
+        .await
+        .unwrap()
+    );
+    let listed = ListedMatch {
+        id: MatchId(NAVI_FAZE),
+        teams: ["faze".into(), "NAVI".into()],
+        scheduled_start: setup.start,
+        event_id: Some(EventId(EVENT)),
+    };
+    (setup, snapshot, listed)
+}
+
+#[tokio::test]
+async fn listing_adoption_preserves_the_members_prediction_and_enables_mvp_pick() {
+    let (s, mut snapshot, listed) = listing_setup().await;
+    {
+        let mut db = s.app.state.db.acquire().await.unwrap();
+        kallbet::store::match_details::replace_lineups(
+            &mut db,
+            MatchId(-1),
+            &[lineup(NAVI, 10), lineup(FAZE, 20)],
+        )
+        .await
+        .unwrap();
+    }
+    s.predict(&s.bob, -1, json!({"team_id": NAVI})).await;
+    let before = s.card(&s.bob, -1).await;
+
+    snapshot.listed_matches.push(listed);
+    s.app.source.put_event(snapshot);
+    poller::tick(&s.app.state).await;
+
+    assert!(card_in(&s.bob, s.league, -1).await.is_none());
+    let after = s.card(&s.bob, NAVI_FAZE).await;
+    assert_eq!(after["my_prediction"], NAVI);
+    assert!(!before["lineups"].is_null());
+    assert_eq!(after["lineups"], before["lineups"]);
+    let saved = s.predict(&s.bob, NAVI_FAZE, mvp(NAVI, NAVI_PLAYER)).await;
+    assert_eq!(saved["mvp_player_id"], NAVI_PLAYER);
+}
+
+#[tokio::test]
+async fn listing_adoption_leaves_local_matches_when_the_id_cannot_be_claimed() {
+    for reason in ["different teams", "ambiguous", "outside window", "hand-added", "id taken"] {
+        let (s, mut snapshot, mut listed) = listing_setup().await;
+        match reason {
+            "different teams" => listed.teams[0] = "Other team".into(),
+            "ambiguous" => snapshot.listed_matches.push(ListedMatch {
+                id: MatchId(555),
+                ..listed.clone()
+            }),
+            "outside window" => listed.scheduled_start += Duration::hours(7),
+            "hand-added" => {
+                sqlx::query("UPDATE matches SET league_id = ?, source = 'manual' WHERE id = -1")
+                    .bind(s.league)
+                    .execute(&s.app.state.db)
+                    .await
+                    .unwrap();
+            }
+            "id taken" => listed.id = MatchId(VITALITY_G2),
+            _ => unreachable!(),
+        }
+        snapshot.listed_matches.push(listed);
+        s.app.source.put_event(snapshot);
+        poller::tick(&s.app.state).await;
+        let local: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM matches WHERE id = -1)")
+            .fetch_one(&s.app.state.db)
+            .await
+            .unwrap();
+        assert!(local, "{reason}");
+    }
 }
 
 // --- Making, changing and clearing ---------------------------------------------

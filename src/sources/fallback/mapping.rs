@@ -488,6 +488,7 @@ pub fn merge(ctx: &Context<'_>, ext: &ExternalSnapshot, ids: &mut LocalIds) -> M
         stage_map: HashMap::new(),
         out: Merged {
             snapshot: EventSnapshot {
+                listed_matches: Vec::new(),
                 event: ctx.event.clone(),
                 stages: Vec::new(),
                 teams: Vec::new(),

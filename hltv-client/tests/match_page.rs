@@ -25,8 +25,13 @@ fn real_finished_pages_and_derived_upcoming_page() {
             1,
         ),
     ] {
-        let parsed =
-            parse_match_details(1, "https://www.hltv.org/matches/1/x", Utc::now(), &html).unwrap();
+        let url = "https://www.hltv.org/matches/1/x";
+        let fetched_at = Utc::now();
+        let parsed = parse_match_details(1, url, fetched_at, &html).unwrap();
+        // Exercise HTML normalized and serialized through a DOM. This does
+        // not run the page's scripts.
+        let dom = scraper::Html::parse_document(&html).html();
+        assert_eq!(parse_match_details(1, url, fetched_at, &dom).unwrap(), parsed);
         assert_eq!(parsed.lineups.len(), 2);
         assert!(parsed.lineups.iter().all(|team| {
             team.players.len() == 5

@@ -8,13 +8,14 @@
 //! collide. When HLTV later shows the same Match, [`rekey_match`] moves
 //! every reference to the HLTV id.
 
-use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use chrono::{DateTime, Duration, Utc};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
-use crate::domain::{DataSourceKind, Event, EventId, MatchId, Team, TeamId};
+use crate::domain::{DataSourceKind, Event, EventId, EventSnapshot, MatchId, Team, TeamId};
 use crate::sources::fallback::mapping::{
     Conflict, IdKind, Mapping, Mappings, NewMapping, Origin, Unmatched,
 };
+use crate::sources::fallback::names::team_key;
 
 /// The canonical id `external_id` of `kind` at `source` is mapped to.
 pub async fn canonical(
@@ -362,10 +363,76 @@ struct SettledMatchRow {
 /// or an existing duplicate). **A ticket adding a table with a match id column
 /// (e.g. #13's Overrides) adds it here.**
 pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<bool, sqlx::Error> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let changed = rekey_match_in(&mut tx, from, to, true).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Uses the listing to identify local Matches after the Event snapshot is saved.
+/// Runs inside the snapshot's write transaction so checking and claiming an id
+/// are atomic.
+pub(crate) async fn adopt_listed_matches(
+    db: &mut SqliteConnection,
+    snapshot: &EventSnapshot,
+    window: Duration,
+) -> Result<(), sqlx::Error> {
+    let locals: Vec<(MatchId, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT m.id, a.name, b.name, m.scheduled_start
+         FROM matches m JOIN teams a ON a.id = m.team_a JOIN teams b ON b.id = m.team_b
+         WHERE m.event_id = ? AND m.id < 0 AND m.league_id IS NULL
+           AND m.scheduled_start IS NOT NULL
+         ORDER BY m.id",
+    )
+    .bind(snapshot.event.id)
+    .fetch_all(&mut *db)
+    .await?;
+    let candidates: Vec<_> = snapshot
+        .listed_matches
+        .iter()
+        .map(|game| {
+            let mut keys = game.teams.each_ref().map(|name| team_key(name));
+            keys.sort();
+            (game, keys)
+        })
+        .collect();
+    for (id, a, b, start) in locals {
+        let mut keys = [team_key(&a), team_key(&b)];
+        keys.sort();
+        if keys.iter().any(String::is_empty) {
+            continue;
+        }
+        let mut matching = candidates.iter().filter(|(candidate, pair)| {
+            candidate.id.0 > 0
+                && pair == &keys
+                && (candidate.scheduled_start - start).abs() <= window
+        });
+        match matching.next() {
+            Some((candidate, _)) if !matching.any(|(other, _)| other.id != candidate.id) => {
+                if rekey_match_in(db, id, candidate.id, false).await? {
+                    tracing::info!(event_id = %snapshot.event.id, from = %id, to = %candidate.id,
+                        "adopted local Match from HLTV listing");
+                } else {
+                    tracing::debug!(match_id = %id, hltv_id = %candidate.id,
+                        "HLTV listing Match id is already stored");
+                }
+            }
+            Some(_) => tracing::debug!(match_id = %id, "ambiguous HLTV listing candidates"),
+            None => tracing::debug!(match_id = %id, "no HLTV listing candidate"),
+        }
+    }
+    Ok(())
+}
+
+async fn rekey_match_in(
+    tx: &mut SqliteConnection,
+    from: MatchId,
+    to: MatchId,
+    merge: bool,
+) -> Result<bool, sqlx::Error> {
     if from == to {
         return Ok(false);
     }
-    let mut tx = db.begin().await?;
     sqlx::query("PRAGMA defer_foreign_keys = ON")
         .execute(&mut *tx)
         .await?;
@@ -417,9 +484,12 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
         return Ok(true);
     };
+
+    if !merge {
+        return Ok(false);
+    }
 
     // Keep the canonical lineup as a unit when both Matches have one.
     sqlx::query(
@@ -592,7 +662,6 @@ pub async fn rekey_match(db: &SqlitePool, from: MatchId, to: MatchId) -> Result<
         .bind(from)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(true)
 }
 
