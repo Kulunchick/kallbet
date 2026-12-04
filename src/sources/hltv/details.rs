@@ -17,6 +17,10 @@ use super::BASE;
 
 const SERVER_DAILY_BUDGET: u32 = 120;
 
+/// The guarded HTTP client for Match pages. Not wired in production since
+/// 2026-12-04 (Match details go through Chrome, `fetch_via_pages`); kept for
+/// the sidecar-shared rules and a possible switch back.
+#[allow(dead_code)]
 pub(crate) fn production_guard(
     db: SqlitePool,
     clock: Arc<dyn Clock>,
@@ -86,7 +90,92 @@ pub(super) async fn fetch(
         .await
         .map_err(|error| SourceError::Unavailable(error.to_string()))?;
     }
-    let details = parse_match_details(id.0, &page.final_url, clock.now(), &page.body)
+    into_details(id, &page.final_url, clock.now(), &page.body)
+}
+
+/// How long Match details rest after a failed page load through Chrome.
+pub(crate) const PAGES_BACKOFF: chrono::Duration = chrono::Duration::hours(2);
+/// `polls` key holding the end of the current back-off.
+const BACKOFF_KEY: &str = "match_details_backoff";
+
+/// Match details through the shared headless Chrome loader (operator decision
+/// 2026-12-04, docs/deploy.md): the same page loads the Event polling uses.
+/// No permanent stop: a failed load or an unparsable page pauses Match details
+/// for [`PAGES_BACKOFF`] (kept in `polls`, so a restart does not retry early).
+/// Every load is charged against [`SERVER_DAILY_BUDGET`].
+pub(super) async fn fetch_via_pages(
+    pages: &dyn super::PageLoader,
+    db: &SqlitePool,
+    id: MatchId,
+    clock: &dyn Clock,
+) -> Result<MatchDetails, SourceError> {
+    let db_error = |error: sqlx::Error| SourceError::Unavailable(error.to_string());
+    let now = clock.now();
+    let until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT polled_at FROM polls WHERE key = ?")
+            .bind(BACKOFF_KEY)
+            .fetch_optional(db)
+            .await
+            .map_err(db_error)?;
+    if let Some(until) = until.filter(|until| *until > now) {
+        return Err(SourceError::Stopped(format!(
+            "HLTV Match details back off until {until}"
+        )));
+    }
+    let day = now.date_naive().to_string();
+    let charged = sqlx::query(
+        "INSERT INTO hltv_daily_requests (day, spent) SELECT ?, 1 WHERE ? > 0
+         ON CONFLICT (day) DO UPDATE SET spent = spent + 1 WHERE spent < ?",
+    )
+    .bind(&day)
+    .bind(SERVER_DAILY_BUDGET)
+    .bind(SERVER_DAILY_BUDGET)
+    .execute(db)
+    .await
+    .map_err(db_error)?;
+    if charged.rows_affected() != 1 {
+        return Err(SourceError::Stopped(format!(
+            "HLTV Match details: daily cap of {SERVER_DAILY_BUDGET} pages reached"
+        )));
+    }
+    let expected_path = format!("{BASE}/matches/{id}/");
+    let canonical_url: Option<String> = sqlx::query_scalar(
+        "SELECT canonical_url FROM match_detail_polls WHERE match_id = ? AND canonical_url IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .map_err(db_error)?;
+    let url = canonical_url
+        .filter(|url| url.starts_with(&expected_path))
+        .unwrap_or_else(|| format!("{expected_path}match"));
+    let result = match pages.load(&url).await {
+        Ok(html) => into_details(id, &url, now, &html),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &result {
+        let until = now + PAGES_BACKOFF;
+        tracing::warn!(match_id = %id, %until, "HLTV Match page through Chrome failed, backing off: {error}");
+        sqlx::query(
+            "INSERT INTO polls (key, polled_at) VALUES (?, ?)
+             ON CONFLICT (key) DO UPDATE SET polled_at = excluded.polled_at",
+        )
+        .bind(BACKOFF_KEY)
+        .bind(until)
+        .execute(db)
+        .await
+        .map_err(db_error)?;
+    }
+    result
+}
+
+fn into_details(
+    id: MatchId,
+    url: &str,
+    now: DateTime<Utc>,
+    html: &str,
+) -> Result<MatchDetails, SourceError> {
+    let details = parse_match_details(id.0, url, now, html)
         .map_err(|error| SourceError::Parse(error.to_string()))?;
     Ok(MatchDetails {
         lineups: details
@@ -496,5 +585,118 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rated, 8);
+    }
+
+    /// A page loader that answers every URL with the same result and counts loads.
+    struct ScriptedPages {
+        html: Option<String>,
+        loads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedPages {
+        fn serving(html: Option<String>) -> Arc<ScriptedPages> {
+            Arc::new(ScriptedPages { html, loads: std::sync::Mutex::new(Vec::new()) })
+        }
+        fn loads(&self) -> usize {
+            self.loads.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl crate::sources::hltv::PageLoader for ScriptedPages {
+        async fn load(&self, url: &str) -> Result<String, SourceError> {
+            self.loads.lock().unwrap().push(url.into());
+            self.html.clone().ok_or_else(|| {
+                SourceError::Unavailable("hltv: Cloudflare challenge did not clear".into())
+            })
+        }
+    }
+
+    async fn spent(app: &crate::testing::TestApp) -> i64 {
+        sqlx::query_scalar("SELECT COALESCE(SUM(spent), 0) FROM hltv_daily_requests")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn match_details_through_the_page_loader_parse_and_count_against_the_cap() {
+        let app = crate::testing::TestApp::new().await;
+        seed_matches(&app, 1).await;
+        let pages = ScriptedPages::serving(Some(match_html(true)));
+        let details = fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(details.lineups.len(), 2);
+        assert!(details.lineups.iter().all(|team| team.players.len() == 5));
+        assert!(details.player_stats.is_some());
+        assert_eq!(pages.loads.lock().unwrap()[0], format!("{BASE}/matches/101/match"));
+        assert_eq!(spent(&app).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_load_backs_off_for_two_hours_then_tries_again() {
+        let app = crate::testing::TestApp::new().await;
+        seed_matches(&app, 1).await;
+        let pages = ScriptedPages::serving(None);
+        let fetch = || fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref());
+
+        assert!(matches!(fetch().await, Err(SourceError::Unavailable(_))));
+        assert_eq!(pages.loads(), 1);
+        app.clock.advance(chrono::Duration::minutes(119));
+        assert!(matches!(fetch().await, Err(SourceError::Stopped(_))));
+        assert_eq!(pages.loads(), 1, "no load during the back-off");
+        app.clock.advance(chrono::Duration::minutes(2));
+        assert!(matches!(fetch().await, Err(SourceError::Unavailable(_))));
+        assert_eq!(pages.loads(), 2, "tried again after two hours");
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_page_backs_off_too() {
+        let app = crate::testing::TestApp::new().await;
+        seed_matches(&app, 1).await;
+        let pages = ScriptedPages::serving(Some("<html><title>HLTV</title></html>".into()));
+        let first = fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref()).await;
+        assert!(matches!(first, Err(SourceError::Parse(_))), "{first:?}");
+        let second = fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref()).await;
+        assert!(matches!(second, Err(SourceError::Stopped(_))), "{second:?}");
+        assert_eq!(pages.loads(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_daily_cap_stops_page_loads_without_a_back_off() {
+        let app = crate::testing::TestApp::new().await;
+        seed_matches(&app, 1).await;
+        let day = app.clock.now().date_naive().to_string();
+        sqlx::query("INSERT INTO hltv_daily_requests (day, spent) VALUES (?, ?)")
+            .bind(&day)
+            .bind(SERVER_DAILY_BUDGET)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+        let pages = ScriptedPages::serving(Some(match_html(false)));
+        let result = fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref()).await;
+        assert!(matches!(result, Err(SourceError::Stopped(_))), "{result:?}");
+        assert_eq!(pages.loads(), 0);
+        app.clock.advance(chrono::Duration::days(1));
+        fetch_via_pages(pages.as_ref(), &app.state.db, MatchId(101), app.clock.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(pages.loads(), 1, "a new UTC day has a fresh cap");
+    }
+
+    #[tokio::test]
+    async fn the_poller_step_uses_the_page_loader_and_stops_at_a_back_off() {
+        use crate::sources::hltv::HltvSource;
+        let mut app = crate::testing::TestApp::new().await;
+        seed_matches(&app, 3).await;
+        let pages = ScriptedPages::serving(None);
+        app.state.source = Arc::new(
+            HltvSource::new(pages.clone(), app.clock.clone())
+                .with_match_details_via_pages(app.state.db.clone()),
+        );
+        crate::poller::match_details::step(&app.state).await.unwrap();
+        // The first failure backs off; the other due Matches are not loaded.
+        assert_eq!(pages.loads(), 1);
     }
 }

@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::poller;
 use crate::ports::{Clock, MatchSource, Notifier, SystemClock, TelegramNotifier};
 use crate::sources::fallback::{FallbackSettings, FallbackSource};
-use crate::sources::hltv::{ChromePages, HltvSource, LogoCache, production_guard};
+use crate::sources::hltv::{ChromePages, HltvSource, LogoCache};
 use crate::sources::liquipedia::LiquipediaSource;
 use crate::sources::pandascore::PandaScoreSource;
 use crate::state::AppState;
@@ -38,12 +38,11 @@ pub fn match_source(
     );
     match &config.chrome_url {
         Some(url) => {
-            let mut hltv = HltvSource::new(Arc::new(ChromePages::new(url.clone())), clock.clone())
-                .with_logos(LogoCache::new(config.logo_dir.clone()));
-            match production_guard(db.clone(), clock.clone()) {
-                Ok(client) => hltv = hltv.with_match_details(Arc::new(client), db.clone()),
-                Err(error) => tracing::warn!("HLTV Match details unavailable: {error}"),
-            }
+            // Match details go through the same Chrome as the Event pages
+            // (operator decision 2026-12-04, docs/deploy.md).
+            let hltv = HltvSource::new(Arc::new(ChromePages::new(url.clone())), clock.clone())
+                .with_logos(LogoCache::new(config.logo_dir.clone()))
+                .with_match_details_via_pages(db.clone());
             chain = chain.with_primary(Arc::new(hltv));
         }
         None => tracing::warn!("KALLBET_CHROME_URL is unset: the HLTV Data Source is skipped"),
