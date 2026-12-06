@@ -23,10 +23,12 @@
 //!
 //! Playoffs slots come from `previous_matches` (present on
 //! `/tournaments/{id}/brackets`): a single-elimination tree gets
-//! `Playoffs { rounds_before_final, slot }`, anything else is `Unplaced`. The
-//! order of `previous_matches` is not top to bottom (Cologne 2026 lists
-//! quarterfinal 4 before 3), so siblings named "<Round> <n>" are ordered by
-//! n; otherwise the listed order is kept.
+//! `Playoffs { rounds_before_final, slot }` and any terminal loser-only
+//! consolation match (e.g. a 3rd-place decider) stays `Unplaced`; anything
+//! else (e.g. a double-elimination bracket) leaves the whole Stage
+//! `Unplaced`. The order of `previous_matches` is not top to bottom (Cologne
+//! 2026 lists quarterfinal 4 before 3), so siblings named "<Round> <n>" are
+//! ordered by n; otherwise the listed order is kept.
 //!
 //! The Event name is the league's name plus the serie's `full_name`: the
 //! serie alone is "Cologne Major 2026" or just "Season 14 2026".
@@ -409,26 +411,80 @@ fn swiss_placements(matches: &[Value]) -> Result<Vec<MatchPlacement>, SourceErro
     Ok(placements)
 }
 
-/// Bracket slots from `previous_matches`; all `Unplaced` unless the matches
-/// form one complete single-elimination tree.
+/// Bracket slots from `previous_matches`; single-elimination matches get
+/// `Playoffs { rounds_before_final, slot }` and terminal loser-only consolation
+/// matches (e.g. a 3rd-place decider) stay `Unplaced`. Any other structure
+/// (e.g. double-elimination) leaves all matches `Unplaced`.
 fn playoffs_placements(matches: &[Value]) -> Result<Vec<MatchPlacement>, SourceError> {
     let unplaced = vec![MatchPlacement::Unplaced; matches.len()];
 
     let mut ids = Vec::new();
-    let mut previous: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut raw_prev: HashMap<i64, Vec<(Option<String>, i64)>> = HashMap::new();
     for m in matches {
         let Some(id) = m["id"].as_i64() else {
             return Err(bad("a match has no id"));
         };
-        let prev: Vec<i64> = m["previous_matches"]
+        let prev: Vec<(Option<String>, i64)> = m["previous_matches"]
             .as_array()
-            .map(|a| a.iter().filter_map(|p| p["match_id"].as_i64()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some((
+                            p["type"].as_str().map(str::to_ascii_lowercase),
+                            p["match_id"].as_i64()?,
+                        ))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         ids.push(id);
-        previous.insert(id, prev);
+        raw_prev.insert(id, prev);
     }
-    if previous.values().all(Vec::is_empty) {
+    if raw_prev.values().all(Vec::is_empty) {
         return Ok(unplaced);
+    }
+
+    let all_referenced: HashSet<i64> = raw_prev
+        .values()
+        .flat_map(|prev| prev.iter().map(|(_, id)| *id))
+        .collect();
+    // Terminal loser-only matches (e.g. a 3rd-place decider fed by the two
+    // semifinal losers) sit beside the single-elimination tree as `Unplaced`.
+    let consolation: HashSet<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let prev = &raw_prev[id];
+            !all_referenced.contains(id)
+                && !prev.is_empty()
+                && prev
+                    .iter()
+                    .all(|(kind, _)| kind.as_deref() == Some("loser"))
+        })
+        .collect();
+    let tree_ids: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !consolation.contains(id))
+        .collect();
+    if tree_ids.is_empty() {
+        return Ok(unplaced);
+    }
+
+    let tree_known: HashSet<i64> = tree_ids.iter().copied().collect();
+    for &id in &consolation {
+        if raw_prev[&id].iter().any(|(_, p)| !tree_known.contains(p)) {
+            return Ok(unplaced);
+        }
+    }
+
+    let mut previous: HashMap<i64, Vec<i64>> = HashMap::with_capacity(tree_ids.len());
+    for &id in &tree_ids {
+        let prev = &raw_prev[&id];
+        if prev.iter().any(|(kind, _)| kind.as_deref() == Some("loser")) {
+            return Ok(unplaced);
+        }
+        previous.insert(id, prev.iter().map(|(_, p)| *p).collect());
     }
 
     // Order siblings by the number in their names ("Quarterfinal 3").
@@ -446,19 +502,22 @@ fn playoffs_placements(matches: &[Value]) -> Result<Vec<MatchPlacement>, SourceE
         }
     }
 
-    let known: HashSet<i64> = ids.iter().copied().collect();
     let mut referenced = HashSet::new();
     for prev in previous.values() {
         if !(prev.is_empty() || prev.len() == 2) {
             return Ok(unplaced);
         }
         for p in prev {
-            if !known.contains(p) || !referenced.insert(*p) {
+            if !tree_known.contains(p) || !referenced.insert(*p) {
                 return Ok(unplaced);
             }
         }
     }
-    let roots: Vec<i64> = ids.iter().copied().filter(|i| !referenced.contains(i)).collect();
+    let roots: Vec<i64> = tree_ids
+        .iter()
+        .copied()
+        .filter(|i| !referenced.contains(i))
+        .collect();
     let [root] = roots.as_slice() else { return Ok(unplaced) };
 
     // Walk down from the final; (depth, slot) per match, leaves must share a depth.
@@ -479,14 +538,16 @@ fn playoffs_placements(matches: &[Value]) -> Result<Vec<MatchPlacement>, SourceE
             }
         }
     }
-    if position.len() != ids.len() || leaf_depths.len() != 1 {
+    if position.len() != tree_ids.len() || leaf_depths.len() != 1 {
         return Ok(unplaced);
     }
     Ok(ids
         .iter()
-        .map(|id| {
-            let (rounds_before_final, slot) = position[id];
-            MatchPlacement::Playoffs { rounds_before_final, slot }
+        .map(|id| match position.get(id) {
+            Some(&(rounds_before_final, slot)) => {
+                MatchPlacement::Playoffs { rounds_before_final, slot }
+            }
+            None => MatchPlacement::Unplaced,
         })
         .collect())
 }

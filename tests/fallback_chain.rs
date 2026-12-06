@@ -1245,3 +1245,80 @@ async fn a_local_match_of_another_stage_is_not_merged_into_stage_one() {
     assert_eq!(stage_two.len(), 2, "Stage 2 local Match must not merge into Stage 1's 101: {stage_two:?}");
     assert!(stage_two.iter().any(|m| m["id"].as_i64().unwrap() < 0));
 }
+
+#[tokio::test]
+async fn placed_pandascore_playoffs_fill_tbd_hltv_slots_without_duplicates() {
+    let c = chain().await;
+    let now = c.app.clock.now();
+    let qf_day = now + Duration::days(4);
+    let sf_day = now + Duration::days(6);
+    let fin_day = now + Duration::days(7);
+
+    // HLTV already created the event with teams in Swiss and empty TBD
+    // Playoffs bracket slots (201..207).
+    let hltv_snap = EventSnapshotBuilder::new(EVENT, "Test Major")
+        .stage(StageKind::Swiss, "Stage 1")
+        .swiss_match(101, (1, 0, 0), "FURIA", "Spirit", now + Duration::hours(2))
+        .swiss_match(102, (1, 0, 0), "Vitality", "1win", now + Duration::hours(3))
+        .swiss_match(103, (1, 0, 0), "G2", "NiP", now + Duration::hours(4))
+        .swiss_match(104, (1, 0, 0), "NAVI", "FUT", now + Duration::hours(5))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(201, (2, 0), qf_day)
+        .playoff_slot(202, (2, 1), qf_day + Duration::hours(3))
+        .playoff_slot(203, (2, 2), qf_day + Duration::days(1))
+        .playoff_slot(204, (2, 3), qf_day + Duration::days(1) + Duration::hours(3))
+        .playoff_slot(205, (1, 0), sf_day)
+        .playoff_slot(206, (1, 1), sf_day + Duration::hours(3))
+        .playoff_slot(207, (0, 0), fin_day)
+        .build(now);
+    c.hltv.put_event(hltv_snap);
+
+    let alice = c.app.user("alice").await;
+    let league = create_league(&alice).await;
+    poller::tick(&c.app.state).await;
+
+    // HLTV stops updating; PandaScore brings populated Playoffs quarterfinals
+    // (one half-TBD, three full) plus an Unplaced 3rd-place decider.
+    c.hltv.fail_with(SourceError::Unavailable("cloudflare".into()));
+    let mut ps_snap = EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+        .stage(StageKind::Swiss, "Swiss Stage")
+        .swiss_match(9101, (1, 0, 0), "FURIA", "Team Spirit", now + Duration::hours(2))
+        .swiss_match(9102, (1, 0, 0), "Team Vitality", "1win", now + Duration::hours(3))
+        .swiss_match(9103, (1, 0, 0), "G2 Esports", "NiP", now + Duration::hours(4))
+        .swiss_match(9104, (1, 0, 0), "Natus Vincere", "FUT Esports", now + Duration::hours(5))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_match(9201, (2, 0), "FURIA", "Team Spirit", qf_day)
+        .playoff_match(9202, (2, 1), "Team Vitality", "1win", qf_day + Duration::hours(3))
+        .playoff_match(9203, (2, 2), "G2 Esports", "NiP", qf_day + Duration::days(1))
+        .playoff_match(9204, (2, 3), "Natus Vincere", "FUT Esports", qf_day + Duration::days(1) + Duration::hours(3))
+        .playoff_slot(9205, (1, 0), sf_day)
+        .playoff_slot(9206, (1, 1), sf_day + Duration::hours(3))
+        .playoff_slot(9207, (0, 0), fin_day)
+        .unplaced_match(9208, "FURIA", "NiP", fin_day - Duration::hours(4))
+        .build(now);
+    // Match the real PGL Singapore 2026 state: QF1 half-TBD (FURIA vs TBD) and
+    // 3rd-place decider TBD vs TBD (`Unplaced`).
+    let qf1 = ps_snap.matches.iter_mut().find(|m| m.id == MatchId(9201)).unwrap();
+    qf1.team_b = None;
+    let decider = ps_snap.matches.iter_mut().find(|m| m.id == MatchId(9208)).unwrap();
+    decider.team_a = None;
+    decider.team_b = None;
+    c.panda.put_event(ps_snap);
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    let all = all_matches(&view);
+    assert!(
+        all.iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "expected no local duplicate matches: {all:?}"
+    );
+    assert_eq!(find_match(&view, 201)["team_a"]["name"], "FURIA");
+    assert_eq!(find_match(&view, 201)["team_b"], Value::Null);
+    assert_eq!(find_match(&view, 202)["team_a"]["name"], "Vitality");
+    assert_eq!(find_match(&view, 202)["team_b"]["name"], "1win");
+    assert_eq!(find_match(&view, 203)["team_a"]["name"], "G2");
+    assert_eq!(find_match(&view, 203)["team_b"]["name"], "NiP");
+    assert_eq!(find_match(&view, 204)["team_a"]["name"], "NAVI");
+    assert_eq!(find_match(&view, 204)["team_b"]["name"], "FUT");
+    assert!(warnings(&alice, league).await["unmatched"].as_array().unwrap().is_empty());
+}

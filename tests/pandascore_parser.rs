@@ -314,6 +314,102 @@ fn a_double_elimination_bracket_is_the_playoffs_with_unplaced_matches() {
     assert!(s.matches.iter().all(|m| m.status == MatchStatus::Upcoming && m.format == MatchFormat::Bo3));
 }
 
+#[test]
+fn a_playoffs_bracket_with_a_third_place_decider_still_places_the_tree() {
+    let serie = fixture("real-major-serie-filter.json")[0].clone();
+    let tournaments = fixture("real-major-tournaments.json");
+    let playoffs_t = by_id(&tournaments, 20710).clone();
+    let mut matches = array(&fixture("real-major-playoffs-brackets.json"));
+    // Append a 3rd-place decider fed by the two semifinals' losers (matches 1513160 & 1513161).
+    let mut decider = doc_example("doc-example-csgo_matches-1-0.json");
+    decider["id"] = json!(1513199);
+    decider["name"] = json!("3rd place decider: TBD vs TBD");
+    decider["status"] = json!("not_started");
+    decider["winner_id"] = Value::Null;
+    decider["opponents"] = json!([]);
+    decider["results"] = json!([]);
+    decider["previous_matches"] = json!([
+        { "type": "loser", "match_id": 1513160 },
+        { "type": "loser", "match_id": 1513161 },
+    ]);
+    matches.push(decider);
+
+    let s = parse::snapshot(
+        &serie,
+        &[TournamentInput {
+            tournament: playoffs_t,
+            matches: matches.clone(),
+        }],
+    )
+    .unwrap();
+
+    let p = |r, slot| MatchPlacement::Playoffs { rounds_before_final: r, slot };
+    assert_eq!(by_name(&s, "Grand final: FURIA vs FAL", &matches).placement, p(0, 0));
+    assert_eq!(by_name(&s, "Semifinal 1: TS vs FAL", &matches).placement, p(1, 0));
+    assert_eq!(by_name(&s, "Semifinal 2: AUR vs FURIA", &matches).placement, p(1, 1));
+    assert_eq!(by_name(&s, "Quarterfinal 1: TS vs G2", &matches).placement, p(2, 0));
+    assert_eq!(by_name(&s, "Quarterfinal 2: VIT vs FAL", &matches).placement, p(2, 1));
+    assert_eq!(by_name(&s, "Quarterfinal 3: FURIA vs 9z", &matches).placement, p(2, 2));
+    assert_eq!(by_name(&s, "Quarterfinal 4: AUR vs BB", &matches).placement, p(2, 3));
+    assert_eq!(
+        by_name(&s, "3rd place decider: TBD vs TBD", &matches).placement,
+        MatchPlacement::Unplaced
+    );
+}
+
+#[test]
+fn a_double_elimination_bracket_with_previous_matches_stays_unplaced() {
+    let serie = fixture("real-major-serie-filter.json")[0].clone();
+    let tournaments = fixture("real-major-tournaments.json");
+    let playoffs_t = by_id(&tournaments, 20710).clone();
+    let node = |id: i64, name: &str, prev: Value| {
+        let mut m = doc_example("doc-example-csgo_matches-1-0.json");
+        m["id"] = json!(id);
+        m["name"] = json!(name);
+        m["status"] = json!("not_started");
+        m["winner_id"] = Value::Null;
+        m["opponents"] = json!([]);
+        m["results"] = json!([]);
+        m["previous_matches"] = prev;
+        m
+    };
+    let matches = vec![
+        node(1, "Upper bracket semifinal 1: A vs B", json!([])),
+        node(2, "Upper bracket semifinal 2: C vs D", json!([])),
+        node(
+            3,
+            "Upper bracket final: TBD vs TBD",
+            json!([{ "type": "winner", "match_id": 1 }, { "type": "winner", "match_id": 2 }]),
+        ),
+        node(
+            4,
+            "Lower bracket round 1: TBD vs TBD",
+            json!([{ "type": "loser", "match_id": 1 }, { "type": "loser", "match_id": 2 }]),
+        ),
+        node(
+            5,
+            "Lower bracket final: TBD vs TBD",
+            json!([{ "type": "winner", "match_id": 4 }, { "type": "loser", "match_id": 3 }]),
+        ),
+        node(
+            6,
+            "Grand final: TBD vs TBD",
+            json!([{ "type": "winner", "match_id": 3 }, { "type": "winner", "match_id": 5 }]),
+        ),
+    ];
+
+    let s = parse::snapshot(
+        &serie,
+        &[TournamentInput {
+            tournament: playoffs_t,
+            matches,
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.matches.len(), 6);
+    assert!(s.matches.iter().all(|m| m.placement == MatchPlacement::Unplaced));
+}
+
 // The Event lists and name matching.
 
 #[test]
