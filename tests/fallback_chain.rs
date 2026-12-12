@@ -1322,3 +1322,320 @@ async fn placed_pandascore_playoffs_fill_tbd_hltv_slots_without_duplicates() {
     assert_eq!(find_match(&view, 204)["team_b"]["name"], "FUT");
     assert!(warnings(&alice, league).await["unmatched"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pandascore_3rd_place_decider_in_playoffs_fills_hltv_groups_tbd_slot_without_duplicates() {
+    let c = chain().await;
+    let now = c.app.clock.now();
+    let qf_day = now + Duration::days(4);
+    let sf_day = now + Duration::days(6);
+    let fin_day = now + Duration::days(7);
+
+    let mut hltv_snap = EventSnapshotBuilder::new(EVENT, "Test Major")
+        .stage(StageKind::Swiss, "Stage 1")
+        .swiss_match(101, (1, 0, 0), "FURIA", "Spirit", now + Duration::hours(2))
+        .swiss_match(102, (1, 0, 0), "Vitality", "1win", now + Duration::hours(3))
+        .swiss_match(103, (1, 0, 0), "G2", "NiP", now + Duration::hours(4))
+        .swiss_match(104, (1, 0, 0), "NAVI", "FUT", now + Duration::hours(5))
+        .stage(StageKind::Groups, "3rd Place Decider Match")
+        .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(201, (2, 0), qf_day)
+        .playoff_slot(202, (2, 1), qf_day + Duration::hours(3))
+        .playoff_slot(203, (2, 2), qf_day + Duration::days(1))
+        .playoff_slot(204, (2, 3), qf_day + Duration::days(1) + Duration::hours(3))
+        .playoff_slot(205, (1, 0), sf_day)
+        .playoff_slot(206, (1, 1), sf_day + Duration::hours(3))
+        .playoff_slot(207, (0, 0), fin_day)
+        .build(now);
+    let hltv_decider = hltv_snap.matches.iter_mut().find(|m| m.id == MatchId(208)).unwrap();
+    hltv_decider.team_a = None;
+    hltv_decider.team_b = None;
+    c.hltv.put_event(hltv_snap);
+
+    let alice = c.app.user("alice").await;
+    let league = create_league(&alice).await;
+    poller::tick(&c.app.state).await;
+
+    // HLTV fails; PandaScore sends 3rd-place decider as `Unplaced` inside its
+    // `Playoffs` stage with only one semifinal loser decided so far.
+    c.hltv.fail_with(SourceError::Unavailable("cloudflare".into()));
+    let mut ps_snap = EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+        .stage(StageKind::Swiss, "Swiss Stage")
+        .swiss_match(9101, (1, 0, 0), "FURIA", "Team Spirit", now + Duration::hours(2))
+        .swiss_match(9102, (1, 0, 0), "Team Vitality", "1win", now + Duration::hours(3))
+        .swiss_match(9103, (1, 0, 0), "G2 Esports", "NiP", now + Duration::hours(4))
+        .swiss_match(9104, (1, 0, 0), "Natus Vincere", "FUT Esports", now + Duration::hours(5))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(9201, (2, 0), qf_day)
+        .playoff_slot(9202, (2, 1), qf_day + Duration::hours(3))
+        .playoff_slot(9203, (2, 2), qf_day + Duration::days(1))
+        .playoff_slot(9204, (2, 3), qf_day + Duration::days(1) + Duration::hours(3))
+        .playoff_slot(9205, (1, 0), sf_day)
+        .playoff_slot(9206, (1, 1), sf_day + Duration::hours(3))
+        .playoff_slot(9207, (0, 0), fin_day)
+        .unplaced_match(9208, "G2 Esports", "1win", fin_day - Duration::hours(4))
+        .build(now);
+    ps_snap.matches.iter_mut().find(|m| m.id == MatchId(9208)).unwrap().team_b = None;
+    c.panda.put_event(ps_snap);
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    let all = all_matches(&view);
+    assert!(
+        all.iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "expected no duplicate local match: {all:?}"
+    );
+    let decider = find_match(&view, 208);
+    assert_eq!(decider["team_a"]["name"], "G2");
+    assert_eq!(decider["team_b"], Value::Null);
+    assert_eq!(decider["source"], "pandascore");
+
+    // Second semifinal finishes: PandaScore populates the other team on 9208.
+    let ps_both = EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+        .stage(StageKind::Swiss, "Swiss Stage")
+        .swiss_match(9101, (1, 0, 0), "FURIA", "Team Spirit", now + Duration::hours(2))
+        .swiss_match(9102, (1, 0, 0), "Team Vitality", "1win", now + Duration::hours(3))
+        .swiss_match(9103, (1, 0, 0), "G2 Esports", "NiP", now + Duration::hours(4))
+        .swiss_match(9104, (1, 0, 0), "Natus Vincere", "FUT Esports", now + Duration::hours(5))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(9201, (2, 0), qf_day)
+        .playoff_slot(9202, (2, 1), qf_day + Duration::hours(3))
+        .playoff_slot(9203, (2, 2), qf_day + Duration::days(1))
+        .playoff_slot(9204, (2, 3), qf_day + Duration::days(1) + Duration::hours(3))
+        .playoff_slot(9205, (1, 0), sf_day)
+        .playoff_slot(9206, (1, 1), sf_day + Duration::hours(3))
+        .playoff_slot(9207, (0, 0), fin_day)
+        .unplaced_match(9208, "G2 Esports", "1win", fin_day - Duration::hours(4))
+        .build(now);
+    c.panda.put_event(ps_both);
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    assert!(
+        all_matches(&view).iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "still no duplicate: {view}"
+    );
+    let decider = find_match(&view, 208);
+    assert_eq!(decider["team_a"]["name"], "G2");
+    assert_eq!(decider["team_b"]["name"], "1win");
+
+    // HLTV recovers with 208 filled in Stage 2 (`Groups`).
+    c.hltv.recover();
+    c.hltv.put_event(
+        EventSnapshotBuilder::new(EVENT, "Test Major")
+            .stage(StageKind::Swiss, "Stage 1")
+            .swiss_match(101, (1, 0, 0), "FURIA", "Spirit", now + Duration::hours(2))
+            .swiss_match(102, (1, 0, 0), "Vitality", "1win", now + Duration::hours(3))
+            .swiss_match(103, (1, 0, 0), "G2", "NiP", now + Duration::hours(4))
+            .swiss_match(104, (1, 0, 0), "NAVI", "FUT", now + Duration::hours(5))
+            .stage(StageKind::Groups, "3rd Place Decider Match")
+            .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_slot(201, (2, 0), qf_day)
+            .playoff_slot(202, (2, 1), qf_day + Duration::hours(3))
+            .playoff_slot(203, (2, 2), qf_day + Duration::days(1))
+            .playoff_slot(204, (2, 3), qf_day + Duration::days(1) + Duration::hours(3))
+            .playoff_slot(205, (1, 0), sf_day)
+            .playoff_slot(206, (1, 1), sf_day + Duration::hours(3))
+            .playoff_slot(207, (0, 0), fin_day)
+            .build(now),
+    );
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    assert!(
+        all_matches(&view).iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "no duplicate after HLTV recovery: {view}"
+    );
+    let decider = find_match(&view, 208);
+    assert_eq!(decider["source"], "hltv");
+    assert_eq!(decider["team_a"]["name"], "G2");
+    assert_eq!(decider["team_b"]["name"], "1win");
+}
+
+#[tokio::test]
+async fn hltv_groups_3rd_place_decider_adopts_local_playoffs_duplicate() {
+    let c = chain().await;
+    let now = c.app.clock.now();
+    let fin_day = now + Duration::days(7);
+
+    // Initially HLTV's 3rd-place decider has no scheduled start yet, so a fallback
+    // decider in `Playoffs` cannot be linked across stages yet and becomes local (< 0).
+    let mut initial_hltv = EventSnapshotBuilder::new(EVENT, "Test Major")
+        .stage(StageKind::Swiss, "Stage 1")
+        .swiss_match(101, (1, 0, 0), "G2", "1win", now + Duration::hours(2))
+        .stage(StageKind::Groups, "3rd Place Decider Match")
+        .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(207, (0, 0), fin_day)
+        .build(now);
+    let slot_208 = initial_hltv.matches.iter_mut().find(|m| m.id == MatchId(208)).unwrap();
+    slot_208.team_a = None;
+    slot_208.team_b = None;
+    slot_208.scheduled_start = None;
+    c.hltv.put_event(initial_hltv);
+
+    let alice = c.app.user("alice").await;
+    let league = create_league(&alice).await;
+    poller::tick(&c.app.state).await;
+
+    c.hltv.fail_with(SourceError::Unavailable("cloudflare".into()));
+    c.panda.put_event(
+        EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+            .stage(StageKind::Swiss, "Swiss Stage")
+            .swiss_match(9101, (1, 0, 0), "G2 Esports", "1win", now + Duration::hours(2))
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_slot(9207, (0, 0), fin_day)
+            .unplaced_match(9208, "G2 Esports", "1win", fin_day - Duration::hours(4))
+            .build(now),
+    );
+    poll_again(&c.app).await;
+
+    let local = all_matches(&matches(&alice, league).await)
+        .into_iter()
+        .find(|m| m["id"].as_i64().unwrap() < 0)
+        .expect("a local duplicate in Playoffs");
+    let res = alice
+        .put(
+            &format!("/api/leagues/{league}/matches/{}/prediction", local["id"]),
+            &json!({ "team_id": local["team_a"]["id"] }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    let picked_team = local["team_a"]["id"].clone();
+
+    // HLTV returns with 208 in Stage 2 (`Groups`) having teams and scheduled start.
+    c.hltv.recover();
+    c.hltv.put_event(
+        EventSnapshotBuilder::new(EVENT, "Test Major")
+            .stage(StageKind::Swiss, "Stage 1")
+            .swiss_match(101, (1, 0, 0), "G2", "1win", now + Duration::hours(2))
+            .stage(StageKind::Groups, "3rd Place Decider Match")
+            .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_slot(207, (0, 0), fin_day)
+            .build(now),
+    );
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    let all = all_matches(&view);
+    assert!(
+        all.iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "expected local Playoffs duplicate adopted into 208: {all:?}"
+    );
+    let decider = find_match(&view, 208);
+    assert_eq!(decider["source"], "hltv");
+    assert_eq!(decider["my_prediction"], picked_team, "prediction followed onto 208: {decider}");
+}
+
+#[tokio::test]
+async fn hltv_groups_3rd_place_decider_adopts_one_sided_tbd_local_playoffs_duplicate() {
+    let c = chain().await;
+    let now = c.app.clock.now();
+    let fin_day = now + Duration::days(7);
+
+    let mut initial_hltv = EventSnapshotBuilder::new(EVENT, "Test Major")
+        .stage(StageKind::Swiss, "Stage 1")
+        .swiss_match(101, (1, 0, 0), "G2", "1win", now + Duration::hours(2))
+        .stage(StageKind::Groups, "3rd Place Decider Match")
+        .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(207, (0, 0), fin_day)
+        .build(now);
+    let slot_208 = initial_hltv.matches.iter_mut().find(|m| m.id == MatchId(208)).unwrap();
+    slot_208.team_a = None;
+    slot_208.team_b = None;
+    slot_208.scheduled_start = None;
+    c.hltv.put_event(initial_hltv);
+
+    let alice = c.app.user("alice").await;
+    let league = create_league(&alice).await;
+    poller::tick(&c.app.state).await;
+
+    c.hltv.fail_with(SourceError::Unavailable("cloudflare".into()));
+    let mut ps_snap = EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+        .stage(StageKind::Swiss, "Swiss Stage")
+        .swiss_match(9101, (1, 0, 0), "G2 Esports", "1win", now + Duration::hours(2))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(9207, (0, 0), fin_day)
+        .unplaced_match(9208, "G2 Esports", "1win", fin_day - Duration::hours(4))
+        .build(now);
+    ps_snap.matches.iter_mut().find(|m| m.id == MatchId(9208)).unwrap().team_b = None;
+    c.panda.put_event(ps_snap);
+    poll_again(&c.app).await;
+
+    let local = all_matches(&matches(&alice, league).await)
+        .into_iter()
+        .find(|m| m["id"].as_i64().unwrap() < 0)
+        .expect("a one-sided local duplicate in Playoffs");
+    assert_eq!(local["team_b"], Value::Null);
+
+    c.hltv.recover();
+    let mut recovered_hltv = EventSnapshotBuilder::new(EVENT, "Test Major")
+        .stage(StageKind::Swiss, "Stage 1")
+        .swiss_match(101, (1, 0, 0), "G2", "1win", now + Duration::hours(2))
+        .stage(StageKind::Groups, "3rd Place Decider Match")
+        .unplaced_match(208, "G2", "1win", fin_day - Duration::hours(4))
+        .stage(StageKind::Playoffs, "Playoffs")
+        .playoff_slot(207, (0, 0), fin_day)
+        .build(now);
+    recovered_hltv.matches.iter_mut().find(|m| m.id == MatchId(208)).unwrap().team_b = None;
+    c.hltv.put_event(recovered_hltv);
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    let all = all_matches(&view);
+    assert!(
+        all.iter().all(|m| m["id"].as_i64().unwrap() > 0),
+        "expected one-sided local duplicate adopted into 208: {all:?}"
+    );
+    let decider = find_match(&view, 208);
+    assert_eq!(decider["source"], "hltv");
+    assert_eq!(decider["team_a"]["name"], "G2");
+    assert_eq!(decider["team_b"], Value::Null);
+}
+
+#[tokio::test]
+async fn cross_stage_consolation_does_not_link_to_earlier_group_stage_match_outside_window() {
+    let c = chain().await;
+    let now = c.app.clock.now();
+    let group_start = now + Duration::hours(2);
+    let playoffs_day = now + Duration::days(4);
+
+    c.hltv.put_event(
+        EventSnapshotBuilder::new(EVENT, "Test Major")
+            .stage(StageKind::Groups, "Group A")
+            .unplaced_match(101, "G2", "1win", group_start)
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_slot(207, (0, 0), playoffs_day)
+            .build(now),
+    );
+    c.hltv.finish(EventId(EVENT), MatchId(101), "G2", (2, 0));
+
+    let alice = c.app.user("alice").await;
+    let league = create_league(&alice).await;
+    poller::tick(&c.app.state).await;
+
+    c.hltv.fail_with(SourceError::Unavailable("cloudflare".into()));
+    c.panda.put_event(
+        EventSnapshotBuilder::new(PS_EVENT, "Test Major 2026")
+            .stage(StageKind::Groups, "Group A")
+            .stage(StageKind::Playoffs, "Playoffs")
+            .playoff_slot(9207, (0, 0), playoffs_day)
+            .unplaced_match(9208, "G2 Esports", "1win", playoffs_day - Duration::hours(2))
+            .build(now),
+    );
+    c.panda.finish(EventId(PS_EVENT), MatchId(9208), "1win", (0, 2));
+    poll_again(&c.app).await;
+
+    let view = matches(&alice, league).await;
+    let group_game = find_match(&view, 101);
+    assert_eq!(group_game["source"], "hltv");
+    assert_eq!(group_game["score"], json!({ "team_a": 2, "team_b": 0 }));
+    assert!(
+        warnings(&alice, league).await["conflicts"].as_array().unwrap().is_empty(),
+        "9208 must not conflict with earlier Group A match 101"
+    );
+}

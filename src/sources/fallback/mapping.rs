@@ -436,8 +436,10 @@ impl<'a> Merger<'a> {
 
     /// Finds the stored Match an external one is, by teams and time, among
     /// the stored Matches of the same Stage (a pair can meet again in a
-    /// later Stage, and bracket slots repeat across bracket Stages). A record
-    /// whose Stage is not stored yet matches nothing.
+    /// later Stage, and bracket slots repeat across bracket Stages). When an
+    /// `Unplaced` match sits in a `Playoffs` stage (e.g. a 3rd-place decider),
+    /// it also falls back to an `Unplaced` match in a `Groups` stage within
+    /// the start-time window.
     fn find(
         &self,
         ext_snapshot: &ExternalSnapshot,
@@ -446,25 +448,84 @@ impl<'a> Merger<'a> {
         taken: &HashSet<i64>,
     ) -> Option<MatchId> {
         let stored = self.ctx.stored?;
-        let stage = self.existing_stage(ext_snapshot, em.stage)?;
         let ext = [self.slot(&em.team_a), self.slot(&em.team_b)];
-        stored
+        if let Some(stage) = self.existing_stage(ext_snapshot, em.stage)
+            && let Some(id) = stored
+                .matches
+                .iter()
+                .filter(|sm| sm.data.stage == stage)
+                .filter(|sm| !claimed.contains(&sm.data.id) && !taken.contains(&sm.data.id.0))
+                .filter_map(|sm| {
+                    let (_, agree) = orient(ext, sm.data.teams(), &self.named)?;
+                    let same_slot = matches!(em.placement, MatchPlacement::Playoffs { .. })
+                        && em.placement == sm.data.placement;
+                    if agree == 0 && !same_slot {
+                        return None;
+                    }
+                    let diff = within(em.scheduled_start, sm.data.scheduled_start, self.ctx.window)?;
+                    Some((agree, -diff, sm.data.id))
+                })
+                .max_by_key(|(agree, diff, _)| (*agree, *diff))
+                .map(|(_, _, id)| id)
+        {
+            return Some(id);
+        }
+        self.find_cross_stage_consolation(stored, ext_snapshot, em, ext, claimed, taken)
+    }
+
+    fn find_cross_stage_consolation(
+        &self,
+        stored: &EventView,
+        ext_snapshot: &ExternalSnapshot,
+        em: &ExternalMatch,
+        ext: [Slot; 2],
+        claimed: &HashSet<MatchId>,
+        taken: &HashSet<i64>,
+    ) -> Option<MatchId> {
+        if !matches!(em.placement, MatchPlacement::Unplaced)
+            || em.scheduled_start.is_none()
+            || stage_kind_of(&ext_snapshot.stages, em.stage) != Some(StageKind::Playoffs)
+        {
+            return None;
+        }
+        let candidates: Vec<(&SourcedMatch, i64)> = stored
             .matches
             .iter()
-            .filter(|sm| sm.data.stage == stage)
+            .filter(|sm| stage_kind_of(&stored.stages, sm.data.stage) == Some(StageKind::Groups))
+            .filter(|sm| matches!(sm.data.placement, MatchPlacement::Unplaced))
             .filter(|sm| !claimed.contains(&sm.data.id) && !taken.contains(&sm.data.id.0))
+            .filter(|sm| sm.data.scheduled_start.is_some())
             .filter_map(|sm| {
-                let (_, agree) = orient(ext, sm.data.teams(), &self.named)?;
-                let same_slot = matches!(em.placement, MatchPlacement::Playoffs { .. })
-                    && em.placement == sm.data.placement;
-                if agree == 0 && !same_slot {
-                    return None;
-                }
                 let diff = within(em.scheduled_start, sm.data.scheduled_start, self.ctx.window)?;
-                Some((agree, -diff, sm.data.id))
+                Some((sm, diff))
+            })
+            .collect();
+        if let Some((_, _, id)) = candidates
+            .iter()
+            .filter_map(|&(sm, diff)| {
+                let (_, agree) = orient(ext, sm.data.teams(), &self.named)?;
+                (agree >= 1).then_some((agree, -diff, sm.data.id))
             })
             .max_by_key(|(agree, diff, _)| (*agree, *diff))
-            .map(|(_, _, id)| id)
+        {
+            return Some(id);
+        }
+        let has_bracket_matches = ext_snapshot.matches.iter().any(|m| {
+            m.stage == em.stage && matches!(m.placement, MatchPlacement::Playoffs { .. })
+        });
+        let has_known_without_unresolved =
+            ext.iter().any(|s| matches!(s, Slot::Known(_))) && !ext.contains(&Slot::Unresolved);
+        if !has_bracket_matches || !has_known_without_unresolved {
+            return None;
+        }
+        let mut empty_slots = candidates
+            .into_iter()
+            .filter(|(sm, _)| sm.data.team_a.is_none() && sm.data.team_b.is_none())
+            .map(|(sm, _)| sm.data.id);
+        match (empty_slots.next(), empty_slots.next()) {
+            (Some(id), None) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -818,6 +879,21 @@ pub fn adoptions(stored: &EventView, snapshot: &EventSnapshot, window: Duration)
                     if agree < needed {
                         return None;
                     }
+                    let cross_stage = is_cross_stage_consolation(
+                        &stored.stages,
+                        &snapshot.stages,
+                        &local.data,
+                        g,
+                    );
+                    if cross_stage
+                        && agree < 2
+                        && g.team_a.is_some()
+                        && g.team_b.is_some()
+                        && a.0 > 0
+                        && b.0 > 0
+                    {
+                        return None;
+                    }
                     // Two teams meet once per Swiss or Playoffs Stage: with
                     // both teams agreeing there, a start time outside the
                     // window is the same Match with a bad time (else its
@@ -829,7 +905,9 @@ pub fn adoptions(stored: &EventView, snapshot: &EventSnapshot, window: Duration)
                                 && matches!(s.kind, StageKind::Swiss | StageKind::Playoffs)
                         });
                     if let Some(existing) = stored_by_id.get(&g.id) {
-                        if existing.data.id.0 <= 0 || existing.data.stage != local.data.stage {
+                        if existing.data.id.0 <= 0
+                            || (existing.data.stage != local.data.stage && !cross_stage)
+                        {
                             return None;
                         }
                         let has_tbd =
@@ -881,28 +959,41 @@ pub fn adoptions(stored: &EventView, snapshot: &EventSnapshot, window: Duration)
             (Some(t), None) | (None, Some(t)) if t.0 > 0 => t,
             _ => continue,
         };
-        if matches!(local.data.placement, MatchPlacement::Unplaced) {
+        let is_unplaced = matches!(local.data.placement, MatchPlacement::Unplaced);
+        if is_unplaced && local.data.scheduled_start.is_none() {
             continue;
         }
         let local_stage = stage_kind_pos(&stored.stages, local.data.stage);
         let mut hits = snapshot.matches.iter().filter(|g| {
-            if used.contains(&g.id)
-                || !same_bucket(local.data.placement, g.placement)
-                || !g.teams().contains(&Some(team))
-            {
+            if used.contains(&g.id) || !g.teams().contains(&Some(team)) {
                 return false;
             }
+            let cross_stage = if is_unplaced {
+                if !matches!(g.placement, MatchPlacement::Unplaced)
+                    || g.scheduled_start.is_none()
+                    || within(g.scheduled_start, local.data.scheduled_start, window).is_none()
+                {
+                    return false;
+                }
+                is_cross_stage_consolation(&stored.stages, &snapshot.stages, &local.data, g)
+            } else {
+                if !same_bucket(local.data.placement, g.placement) {
+                    return false;
+                }
+                false
+            };
             match stored_by_id.get(&g.id) {
                 Some(existing) => {
                     existing.data.id.0 > 0
-                        && existing.data.stage == local.data.stage
+                        && (existing.data.stage == local.data.stage || cross_stage)
                         && (existing.data.team_a.is_none()
                             || existing.data.team_b.is_none()
                             || existing.data.teams().contains(&Some(team)))
                 }
                 None => {
-                    local_stage.is_some()
-                        && stage_kind_pos(&snapshot.stages, g.stage) == local_stage
+                    cross_stage
+                        || (local_stage.is_some()
+                            && stage_kind_pos(&snapshot.stages, g.stage) == local_stage)
                 }
             }
         });
@@ -940,6 +1031,24 @@ fn same_bucket(a: MatchPlacement, b: MatchPlacement) -> bool {
         ) => ra == rb && sa == sb,
         _ => false,
     }
+}
+
+fn stage_kind_of(stages: &[Stage], ordinal: StageOrdinal) -> Option<StageKind> {
+    stages.iter().find(|s| s.ordinal == ordinal).map(|s| s.kind)
+}
+
+fn is_cross_stage_consolation(
+    stored_stages: &[Stage],
+    snapshot_stages: &[Stage],
+    local: &Match,
+    candidate: &Match,
+) -> bool {
+    matches!(local.placement, MatchPlacement::Unplaced)
+        && matches!(candidate.placement, MatchPlacement::Unplaced)
+        && local.scheduled_start.is_some()
+        && candidate.scheduled_start.is_some()
+        && stage_kind_of(stored_stages, local.stage) == Some(StageKind::Playoffs)
+        && stage_kind_of(snapshot_stages, candidate.stage) == Some(StageKind::Groups)
 }
 
 fn stage_kind_pos(stages: &[Stage], ordinal: StageOrdinal) -> Option<(StageKind, usize)> {
