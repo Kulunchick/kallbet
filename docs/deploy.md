@@ -76,6 +76,16 @@ Rollback: `ssh <host>`, then `docker tag kallbet:<previous-tag> kallbet:latest &
 
 Logs: `docker compose logs -f kallbet`.
 
+## CI/CD
+
+Since 2026-12-18 GitHub Actions builds and deploys the server image on every merge to `main`.
+
+- `.github/workflows/ci.yml` runs on every pull request: `cargo test`, and in `web/` `npm run build` and `npm run check:locales`.
+- `.github/workflows/image.yml` runs on `main`: it builds the `Dockerfile` image, pushes `ghcr.io/kulunchick/kallbet:<sha>` and `:latest`, then deploys over SSH.
+- The deploy key is restricted on the server to one command, `deploy kallbet <40-char sha>` (forced command in the `studyflow-infra` repository, `deploy/ssh-entry.sh`). The server side is `deploy/kallbet-deploy.sh` there: it pulls the image, takes `docker-compose.yml`, `backup.sh` and `restore.sh` of that commit from this repository (the compose file is validated first), restarts `kallbet`, waits for the health check and rolls back to the previous image if it does not come up. The two newest image tags stay on the host.
+- Repository secrets: `DEPLOY_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`; the workflow uses the GitHub environment `production`.
+- The AI sidecar is not deployed by CI: it is a binary in `/opt/kallbet` run by the systemd unit `kallbet-ai`. The manual `deploy/deploy.sh` still works.
+
 ## HLTV impersonation build
 
 The server's Event poller can adopt local fallback Matches using the upcoming entries in the existing HLTV `/matches` load. Look for `adopted local Match from HLTV listing` with the Event ID and both Match IDs. Debug logs report missing or ambiguous candidates and already-stored IDs.
